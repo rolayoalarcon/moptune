@@ -15,6 +15,47 @@ moptune import   config.yaml grid.csv   # optional: add configurations you alrea
 Install: `pip install -e .` (add `[gp]` for the Gaussian-process sampler, `[test]` for pytest).
 Try it: `cd examples && moptune run dtlz2.yaml && moptune refine dtlz2.yaml && moptune analyze dtlz2.yaml`.
 
+## Examples
+
+Both examples use a small simulated tool, so they run anywhere in well under a minute.
+
+**`examples/arraylib_sim.yaml`: two objectives, three hyperparameters.** A simulated
+arrayed mutant library: 94 known mutants in 384 wells, with uneven sequencing depth,
+cross-talk into wrong wells (sometimes stronger than the true well), contaminant
+barcodes and stray background reads. Three settings decide in which wells each
+barcode is called:
+
+| hyperparameter | type | meaning |
+|---|---|---|
+| `global_thr` | int, 5–500, log scale | a well needs at least this many reads |
+| `local_thr` | float, 0–1 | ... and at least this fraction of the barcode's best well |
+| `max_wells` | int, 1–8 | barcodes called in more wells are dropped as unresolvable |
+
+The two objectives pull in opposite directions: maximise `num_matches` (mutants called
+in their true well, ideal 94) and minimise `num_multiple_assignments` (barcodes called
+in more than one well, ideal 0). Each hyperparameter trades them differently.
+`global_thr` drops weak wells and shallow mutants with them; `local_thr` drops wells
+that are weak relative to the barcode's best one; `max_wells` gives up on ambiguous
+barcodes entirely. The tool is deterministic, so the config sets `deterministic: true`.
+
+```
+cd examples
+moptune run arraylib_sim.yaml                              # 400 evaluations, ~20 s
+moptune refine arraylib_sim.yaml --n-trials 100
+moptune analyze arraylib_sim.yaml                          # equal weights
+moptune analyze arraylib_sim.yaml --weight num_matches=2   # prefer more matches
+```
+
+The exact Pareto front of this toy problem is known from a brute-force sweep: it runs
+from (94 matches, 98 multiple assignments) to (43, 0). With 500 evaluations, moptune's
+front lies within 1–3 multiple assignments of it over most of its length, but further
+off at the extreme corners: NSGA-II spreads its effort along the whole front, not into
+its ends.
+
+**`examples/dtlz2.yaml`: three objectives, three continuous parameters.** The DTLZ2
+benchmark (true front: a sphere octant), with 2 % simulated crashes. Useful for checking
+that the method finds the known balanced compromise; see the method section below.
+
 ## The tool contract
 
 moptune runs your tool once per configuration, as an argv list (no shell), with
@@ -226,4 +267,4 @@ res.recommendation["best"]; res.front.head()
   processes on one study, a configuration that another process evaluated after this one
   started may be evaluated again.
 - `sampler: qmc` needs scipy (`pip install scipy`); it is not a core dependency.
-- Tests: `pytest` (50 tests, including end-to-end runs on DTLZ2 with continuous and mixed search spaces).
+- Tests: `pytest` (62 tests, including end-to-end runs on DTLZ2 with continuous and mixed search spaces).

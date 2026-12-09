@@ -1,0 +1,34 @@
+# Two objectives, three hyperparameters (two integer, one continuous).
+# Run from this directory:
+#   moptune run arraylib_sim.yaml
+#   moptune refine arraylib_sim.yaml --n-trials 100
+#   moptune analyze arraylib_sim.yaml
+#   moptune analyze arraylib_sim.yaml --weight num_matches=2    # care more about matches
+study_name: arraylib_sim
+output_dir: out_arraylib_sim
+
+parameters:
+  global_thr: {type: int, low: 5, high: 500, log: true}   # spans two orders of magnitude
+  local_thr:  {low: 0.0, high: 1.0}                       # continuous; 1.0 = best well only
+  max_wells:  {type: int, low: 1, high: 8}
+
+objectives:
+  num_matches:              {direction: maximize, ideal: 94.0}
+  num_multiple_assignments: {direction: minimize, ideal: 0.0}
+  # add 'weight: 2' to num_matches to prefer more matches in the recommendation
+
+command:
+  args: ["python3", "arraylib_sim_tool.py", "--global_thr", "{global_thr}",
+         "--local_thr", "{local_thr}", "--max_wells", "{max_wells}"]
+  workdir: "."               # relative to this file, so the script is found next to it
+  parse: json_stdout
+  timeout: 30
+  deterministic: true        # same settings -> same result: repeated proposals are not re-run
+
+search:
+  strategy: front
+  sampler: nsga2
+  n_trials: 400
+  n_jobs: 4
+  population_size: 40
+  seed: 1
