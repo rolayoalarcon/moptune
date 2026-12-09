@@ -1,0 +1,28 @@
+study_name: dtlz2_demo
+output_dir: out_dtlz2
+
+parameters:
+  a: {low: 0.0, high: 1.0}
+  b: {low: 0.0, high: 1.0}
+  c: {low: 0.0, high: 1.0}
+
+objectives:
+  f1:      {direction: minimize, ideal: 0.0, scale: 1.0}
+  quality: {direction: maximize, ideal: 1.0, scale: 1.0}
+  f3:      {direction: minimize, ideal: 0.0, scale: 1.0}
+
+command:
+  # workdir is resolved relative to this YAML file, so the script is found next to it.
+  # (Without workdir, the command runs inside each trial's own directory.)
+  args: ["python3", "dtlz2_tool.py", "--a", "{a}", "--b", "{b}", "--c", "{c}", "--fail-prob", "0.02"]
+  workdir: "."
+  parse: json_stdout
+  timeout: 30
+
+search:
+  strategy: front
+  sampler: nsga2
+  n_trials: 600
+  n_jobs: 4
+  population_size: 60
+  seed: 1

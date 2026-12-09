@@ -1,0 +1,134 @@
+# moptune
+
+Multi-objective hyperparameter optimisation of an **external tool**, with a
+principled way to pick **one** configuration: the best compromise relative to a
+known ideal (reference) point.
+
+```
+moptune init                      # write a template config
+moptune run      config.yaml      # stage 1: map the Pareto front (NSGA-II), resumable
+moptune refine   config.yaml      # stage 2: focused search for the best compromise (WS-CMA-ES)
+moptune analyze  config.yaml      # front, recommendation, robustness, plots, CSVs
+moptune import   config.yaml grid.csv   # optional: add configurations you already evaluated
+```
+
+Install: `pip install -e .` (add `[gp]` for the Gaussian-process sampler, `[test]` for pytest).
+Try it: `cd examples && moptune run dtlz2.yaml && moptune refine dtlz2.yaml && moptune analyze dtlz2.yaml`.
+
+## The tool contract
+
+moptune runs your tool once per configuration, as an argv list (no shell), with
+placeholders `{<param>}`, `{trial_dir}`, `{trial_number}`:
+
+```yaml
+command:
+  args: ["my_tool", "--a", "{a}", "--b", "{b}", "--out", "{trial_dir}/res.json"]
+  parse: json_stdout          # last non-empty stdout line is {"obj1": .., "obj2": .., "obj3": ..}
+  # parse: json_file + output_file: "{trial_dir}/res.json"
+  timeout: 300
+  workdir: "."                # optional; relative to the YAML file. Default: the trial's own directory
+```
+
+A non-zero exit code, a timeout, a missing or non-finite objective all mark the trial
+FAIL; the search continues. stdout/stderr/command of every trial are kept in
+`output_dir/trials/<number>/`. Parameter values are passed at full float precision.
+
+## Method and design decisions
+
+**Objectives are converted to shortfalls.** For each objective, dᵢ = distance from
+the stated ideal in the bad direction (`value - ideal` when minimising,
+`ideal - value` when maximising). Everything downstream minimises dᵢ ≥ 0, so
+mixed directions need no special handling.
+
+**Stage 1, `run`: map the whole front.** NSGA-II (default) is the right tool for
+cheap evaluations, continuous parameters and budgets of hundreds to thousands: it
+needs no surrogate model, parallelises trivially, and spreads its effort across the
+whole front. That spread is what you want here, because you can't normalise the
+objectives (next point) until you know the achievable range of each. NSGA-III is
+the alternative for many (≥4) objectives. TPE, random, Sobol QMC and GP (needs
+PyTorch; worthwhile only when evaluations become expensive) are also available.
+`n_trials` is a total budget of completed trials, so `run` resumes. Storage is an
+Optuna journal file, so you can start extra `moptune run` processes on the same
+config to add workers.
+
+**Normalisation (the decision that defines "equal importance").** Each shortfall
+is rescaled to [0, 1] over the Pareto front: 0 = best value achieved on the front
+(empirical ideal), 1 = worst value on the front (nadir). Equal weights then mean
+"each objective's achievable trade-off range counts equally". Scaling by the
+stated ideal would quietly down-weight any objective whose ideal is far out of
+reach. Scaling by the range over all trials would let bad configurations set the
+weights. The stated ideal is still reported (`shortfall_from_ideal`) to show how
+far from perfect the recommendation is.
+
+**Selection metric: augmented Chebyshev.** max ñᵢ + ρ Σ ñᵢ with ρ = 10⁻³. The max
+term picks the most balanced configuration (the one whose worst objective is least
+bad) and, unlike a weighted sum, can reach every point of a non-convex front. The
+small sum term breaks ties, so the winner is properly Pareto-optimal rather than
+only weakly so. L1 and L2 are reported for comparison. On a concave front (like
+the DTLZ2 example) the L1 winner is a corner, not a compromise: that is a known
+failure of weighted sums, not a bug.
+
+**Stage 2, `refine`: exploit.** NSGA-II samples the compromise region only
+sparsely. `refine` freezes the stage-1 normalisation and minimises the augmented
+Chebyshev distance directly with WS-CMA-ES, which estimates the initial
+mean/covariance from the best-scoring stage-1 trials. On the example, 150 refine
+evaluations lowered the best score by about 9 % after stage 1 had plateaued, and
+moved the distance parameter to 0.5015 (true optimum 0.5). Refine trials are a
+separate Optuna study and are merged into the analysis.
+
+**Robustness instead of a single winner.** With a continuous front, hundreds of
+configurations are nearly tied, so "probability that this exact trial wins" is
+uninformative. `analyze` reports:
+- the **near-optimal set**: all front points within `--tol` (default 0.02, i.e. 2 %
+  of each trade-off range) of the best score, and their parameter ranges, i.e. how
+  precisely the data pin down the configuration;
+- **sensitivity to the weights**: weights drawn from Dirichlet(c, c, c) around
+  equal (c = 10 → SD ≈ 25 % per weight for 3 objectives; c = 1 → uniform over all
+  weightings). It reports the 5–95 % range of the winning parameters. A wide range
+  means the answer depends on how strictly you mean "equally important".
+
+**Alternative search strategy: `strategy: compromise`.** This optimises the
+augmented Chebyshev distance from the first trial, using fixed `scale` values that
+you set per objective. Use it when you already know the trade-off scales and don't
+need the front; otherwise prefer run → refine.
+
+## Outputs (`output_dir/analysis/`)
+
+| file | content |
+|---|---|
+| `recommendation.json` | recommended configuration, scores, near-optimal set, weight sensitivity, normalisation used |
+| `trials.csv` | every complete trial: parameters, objectives, shortfalls `d_*`, normalised `n_*`, `pareto`, scores, `stage` |
+| `pareto_front.csv`, `near_optimal.csv`, `weight_stability.csv`, `convergence.csv` | subsets / diagnostics |
+| `objective_pairs.png` | 2-D projections of the objectives: front, compromise, ideal |
+| `pareto_parallel.png` | normalised front, coloured by compromise score |
+| `parameters_vs_score.png` | where the good compromises are in parameter space (profile-like view) |
+| `convergence.png` | best score and hypervolume vs. trials; a plateau means more trials won't help |
+
+Reading the results into R:
+
+```r
+library(tidyverse); library(jsonlite)
+tr  <- read_csv("moptune_out/analysis/trials.csv")
+rec <- fromJSON("moptune_out/analysis/recommendation.json")
+ggplot(tr, aes(a, b, colour = augCheb)) + geom_point() + facet_wrap(~ cut(c, 4)) +
+  scale_colour_viridis_c(direction = -1)
+```
+
+## Python API
+
+```python
+from moptune import load_config, run, refine, all_trials, analyse
+cfg = load_config("config.yaml")
+run(cfg); refine(cfg, n_trials=200)
+res = analyse(cfg, all_trials(cfg), tol=0.02)
+res.recommendation["best"]; res.front.head()
+```
+
+## Notes and limits
+
+- Ideal values must really be best-possible. A warning is raised if any trial beats one.
+- Imported trials (`moptune import`) are used by TPE/GP/random and in the analysis.
+  NSGA-II/III only breed from their own generations.
+- With `n_jobs > 1`, a few more trials than `n_trials` can complete (in-flight trials finish).
+- Only continuous (optionally log-scaled) parameters for now.
+- Tests: `pytest` (23 tests, including end-to-end runs on DTLZ2).

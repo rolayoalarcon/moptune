@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moptune"
+version = "0.1.0"
+description = "Multi-objective hyperparameter optimisation of external tools, with reference-point (compromise) selection"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "optuna>=4.0",
+    "numpy>=1.23",
+    "pandas>=1.5",
+    "pyyaml>=6.0",
+    "matplotlib>=3.6",
+    "cmaes>=0.10",
+]
+
+[project.optional-dependencies]
+gp = ["torch", "scipy"]
+test = ["pytest>=7"]
+
+[project.scripts]
+moptune = "moptune.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
