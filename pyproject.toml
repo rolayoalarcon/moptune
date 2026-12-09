@@ -7,7 +7,7 @@ name = "moptune"
 version = "0.1.0"
 description = "Multi-objective hyperparameter optimisation of external tools, with reference-point (compromise) selection"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.8"
 dependencies = [
     "optuna>=4.0",
     "numpy>=1.23",
