@@ -29,9 +29,45 @@ command:
   workdir: "."                # optional; relative to the YAML file. Default: the trial's own directory
 ```
 
+## The search space
+
+```yaml
+parameters:
+  alpha:  {low: 0.0,  high: 1.0}                 # continuous
+  lr:     {low: 1e-4, high: 1e-1, log: true}     # continuous, log-scaled
+  thresh: {low: 0.0,  high: 1.0, step: 0.05}     # discrete grid 0.0, 0.05, ..., 1.0
+  k:      {type: int, low: 5, high: 50}          # integers 5, 6, ..., 50
+  window: {type: int, low: 10, high: 100, step: 10}
+  depth:  {type: int, low: 1, high: 64, log: true}
+```
+
+Continuous, integer and stepped-float parameters can be mixed freely.
+`high - low` must be a multiple of `step`, and `log` can't be combined with an
+explicit `step`. Discrete parameters stay **ordered numeric** dimensions; they are
+not treated as unordered categories. That matters because every sampler can then
+use the ordering, i.e. that `k = 20` lies between 10 and 30. NSGA-II crosses over
+and mutates them as numbers, TPE and GP model them on the number line, and CMA-ES
+rounds its continuous proposals to the grid. When discrete parameters are present,
+CMA-ES (`refine`, or `sampler: cmaes`) runs **with margin** (Hamano et al., 2022).
+This keeps the sampling distribution from collapsing onto a single value of a
+discrete parameter, which plain CMA-ES with rounding is prone to.
+
+Values reach your tool exactly as written on the grid: integers as `20`, never
+`20.0`, and stepped floats as `0.35`, never `0.35000000000000003`. `trials.csv`
+and `recommendation.json` use the same clean values. `moptune import` skips rows
+whose discrete parameters are off the grid, e.g. `k = 2.5`.
+
+**Discrete parameters can mask the continuous ones.** On a coarse grid, the
+objectives change in steps as a discrete parameter moves. A small error in a
+weakly identified continuous parameter can then be traded against the choice of
+grid point. So the continuous parameter is pinned down less precisely than in a
+fully continuous problem, even when the discrete choice is exactly right. In that
+case, look at the near-optimal parameter ranges in `recommendation.json` rather
+than at the single best value.
+
 A non-zero exit code, a timeout, a missing or non-finite objective all mark the trial
 FAIL; the search continues. stdout/stderr/command of every trial are kept in
-`output_dir/trials/<number>/`. Parameter values are passed at full float precision.
+`output_dir/trials/<number>/`. Continuous parameter values are passed at full float precision.
 
 ## Method and design decisions
 
@@ -41,7 +77,7 @@ the stated ideal in the bad direction (`value - ideal` when minimising,
 mixed directions need no special handling.
 
 **Stage 1, `run`: map the whole front.** NSGA-II (default) is the right tool for
-cheap evaluations, continuous parameters and budgets of hundreds to thousands: it
+cheap evaluations, numeric (continuous or ordered discrete) parameters and budgets of hundreds to thousands: it
 needs no surrogate model, parallelises trivially, and spreads its effort across the
 whole front. That spread is what you want here, because you can't normalise the
 objectives (next point) until you know the achievable range of each. NSGA-III is
@@ -130,5 +166,7 @@ res.recommendation["best"]; res.front.head()
 - Imported trials (`moptune import`) are used by TPE/GP/random and in the analysis.
   NSGA-II/III only breed from their own generations.
 - With `n_jobs > 1`, a few more trials than `n_trials` can complete (in-flight trials finish).
-- Only continuous (optionally log-scaled) parameters for now.
-- Tests: `pytest` (23 tests, including end-to-end runs on DTLZ2).
+- Parameters are numeric: continuous, integer or stepped float. Unordered categorical
+  choices (e.g. an algorithm name) are not supported yet.
+- `sampler: qmc` needs scipy (`pip install scipy`); it is not a core dependency.
+- Tests: `pytest` (39 tests, including end-to-end runs on DTLZ2 with continuous and mixed search spaces).
