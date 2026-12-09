@@ -73,15 +73,20 @@ def scores(N: np.ndarray, weights: Optional[np.ndarray] = None, rho: float = 1e-
 
 
 def weight_stability(N_front: np.ndarray, concentration: float = 10.0, n_draws: int = 5000,
-                     rho: float = 1e-3, seed: Optional[int] = 0) -> np.ndarray:
-    """P(best) for each front point under Dirichlet(concentration) weights (mean = equal).
+                     rho: float = 1e-3, seed: Optional[int] = 0,
+                     weights: Optional[np.ndarray] = None) -> np.ndarray:
+    """P(best) for each front point when the weights are perturbed around `weights`.
 
+    Weights are drawn as k * Dirichlet(concentration * k * p), p = weights / sum(weights),
+    so their mean is the given weights (equal weights if None) rescaled to mean 1.
+    With equal weights this is Dirichlet(concentration, ..., concentration):
     concentration 10 -> each weight has SD ~25 % of its mean (for 3 objectives);
     concentration 1   -> uniform over all weightings.
     """
     rng = np.random.default_rng(seed)
     k = N_front.shape[1]
-    W = rng.dirichlet(np.full(k, concentration), size=n_draws) * k     # (draws, k)
+    p = np.full(k, 1.0 / k) if weights is None else np.asarray(weights, float) / np.sum(weights)
+    W = rng.dirichlet(concentration * k * p, size=n_draws) * k     # (draws, k)
     # scores for all draws at once: (draws, points)
     WN = W[:, None, :] * N_front[None, :, :]
     S = WN.max(axis=2) + rho * WN.sum(axis=2)
@@ -159,7 +164,8 @@ def analyse(cfg: Config, df: pd.DataFrame, concentration: float = 10.0, n_draws:
     mask = pareto_mask(D)
     N, lo, hi = normalise(D, mask)
     rho = cfg.search.rho
-    S = scores(N, rho=rho)
+    w = np.array(cfg.weights)
+    S = scores(N, weights=w, rho=rho)
 
     table = df.copy()
     for j, n in enumerate(names):
@@ -188,7 +194,7 @@ def analyse(cfg: Config, df: pd.DataFrame, concentration: float = 10.0, n_draws:
 
     # robustness to the 'equal importance' assumption
     Nf = front[[f"n_{n}" for n in names]].to_numpy()
-    p = weight_stability(Nf, concentration=concentration, n_draws=n_draws, rho=rho, seed=seed)
+    p = weight_stability(Nf, concentration=concentration, n_draws=n_draws, rho=rho, seed=seed, weights=w)
     stab = front[["uid"] + pnames + names].copy()
     stab["p_best"] = p
     stab = stab[stab["p_best"] > 0].sort_values("p_best", ascending=False).reset_index(drop=True)
@@ -205,6 +211,7 @@ def analyse(cfg: Config, df: pd.DataFrame, concentration: float = 10.0, n_draws:
         return out
 
     rec = {
+        "weights": dict(zip(names, map(float, w))),
         "best": per_metric["augCheb"],
         "winner_by_metric": {m: per_metric[m]["uid"] for m in METRICS},
         "augCheb_gap_of_other_metric_winners": gaps,

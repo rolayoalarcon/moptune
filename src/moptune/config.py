@@ -116,6 +116,7 @@ class Objective:
     direction: str            # "minimize" or "maximize"
     ideal: float              # best possible value (reference / utopia point)
     scale: Optional[float] = None  # only needed for strategy "compromise"
+    weight: float = 1.0            # relative importance in the compromise selection
 
     def validate(self) -> None:
         if self.direction not in ("minimize", "maximize"):
@@ -124,6 +125,8 @@ class Objective:
             raise ConfigError(f"objective {self.name!r}: ideal must be finite")
         if self.scale is not None and not self.scale > 0:
             raise ConfigError(f"objective {self.name!r}: scale must be > 0")
+        if not (math.isfinite(self.weight) and self.weight > 0):
+            raise ConfigError(f"objective {self.name!r}: weight must be > 0")
 
     def shortfall(self, value: float) -> float:
         """Distance from the ideal in the 'bad' direction (>= 0 if ideal is truly best)."""
@@ -190,6 +193,35 @@ class Config:
     def objective_names(self) -> List[str]:
         return [o.name for o in self.objectives]
 
+    @property
+    def weights(self) -> List[float]:
+        """Objective weights rescaled to mean 1 (equal weights -> all 1), so scores and the
+        near-optimal tolerance stay on the same scale whatever the absolute weight values."""
+        w = [o.weight for o in self.objectives]
+        return [x * len(w) / sum(w) for x in w]
+
+    @property
+    def equal_weights(self) -> bool:
+        return len({o.weight for o in self.objectives}) == 1
+
+    @property
+    def weights_tag(self) -> str:
+        """'' for equal weights, else e.g. '_w2-1' (weights relative to the smallest)."""
+        if self.equal_weights:
+            return ""
+        m = min(o.weight for o in self.objectives)
+        return "_w" + "-".join(f"{o.weight / m:.4g}" for o in self.objectives)
+
+    def set_weights(self, weights: Dict[str, float]) -> None:
+        """Override objective weights, e.g. from the command line."""
+        unknown = set(weights) - set(self.objective_names)
+        if unknown:
+            raise ConfigError(f"unknown objective(s) in weights: {sorted(unknown)}")
+        for o in self.objectives:
+            if o.name in weights:
+                o.weight = float(weights[o.name])
+            o.validate()
+
     def validate(self) -> None:
         for p in self.parameters:
             p.validate()
@@ -216,7 +248,8 @@ def _from_dict(d: Dict[str, Any], base_dir: Path) -> Config:
                             step=None if v.get("step") is None else float(v["step"]))
                   for k, v in d["parameters"].items()]
         objs = [Objective(name=k, direction=v["direction"], ideal=float(v["ideal"]),
-                          scale=None if v.get("scale") is None else float(v["scale"]))
+                          scale=None if v.get("scale") is None else float(v["scale"]),
+                          weight=float(v.get("weight", 1.0)))
                 for k, v in d["objectives"].items()]
         c = d["command"]
         args = c["args"]
@@ -266,6 +299,8 @@ objectives:                      # 'ideal' = best possible value (reference poin
   obj2: {direction: maximize, ideal: 1.0}
   obj3: {direction: minimize, ideal: 0.0}
   # 'scale: <value>' per objective is required only for strategy: compromise
+  # 'weight: <value>' (default 1) makes an objective count more in the compromise selection,
+  # e.g. weight: 2 on obj1 = obj1's trade-off range counts twice as much as the others'
 
 command:
   # argv list; placeholders: {<param>}, {trial_dir}, {trial_number}
