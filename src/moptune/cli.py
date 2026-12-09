@@ -12,7 +12,7 @@ import pandas as pd
 
 from .analysis import analyse
 from .config import TEMPLATE, load_config
-from .optimize import all_trials, import_results, refine, run, trials_frame
+from .optimize import all_trials, import_results, n_cached, n_complete, refine, run, trials_frame
 
 
 def _fmt_range(d: dict) -> str:
@@ -93,13 +93,14 @@ def main(argv=None) -> int:
         study = run(cfg, n_trials=a.n_trials, n_jobs=a.n_jobs, show_progress_bar=a.progress)
         df = trials_frame(cfg, study)
         n_fail = len([t for t in study.trials if t.state == optuna.trial.TrialState.FAIL])
-        print(f"{len(df)} complete trials ({n_fail} failed). Next: moptune analyze {a.config}")
+        reused = f", {n_cached(study)} repeated configurations reused" if cfg.command.deterministic else ""
+        print(f"{len(df)} complete trials ({n_fail} failed{reused}). Next: moptune analyze {a.config}")
         return 0
     if a.cmd == "refine":
         study = refine(cfg, n_trials=a.n_trials, n_jobs=a.n_jobs, sampler=a.sampler,
                        show_progress_bar=a.progress)
-        n_ok = len([t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE])
-        print(f"{n_ok} complete refine trials. Next: moptune analyze {a.config}")
+        reused = f" ({n_cached(study)} repeated configurations reused)" if cfg.command.deterministic else ""
+        print(f"{n_complete(study)} complete refine trials{reused}. Next: moptune analyze {a.config}")
         return 0
     if a.cmd == "import":
         n = import_results(cfg, pd.read_csv(a.csv))

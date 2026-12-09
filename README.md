@@ -27,7 +27,23 @@ command:
   # parse: json_file + output_file: "{trial_dir}/res.json"
   timeout: 300
   workdir: "."                # optional; relative to the YAML file. Default: the trial's own directory
+  deterministic: true         # optional: same parameters always give the same result
 ```
+
+**`deterministic: true`** (default `false`): set it if your tool always gives the same
+result for the same parameter values. NSGA-II regularly proposes configurations it has
+already evaluated, because a child can be an unchanged copy of a parent. With discrete
+parameters this is common: in a 500-trial run on a space with two integer parameters
+and one continuous one, 60 of 500 tool runs (12 %) repeated earlier configurations.
+With `deterministic: true`, a repeated configuration reuses the stored result. The
+sampler still sees it as a completed trial, but the tool doesn't run, the repeat doesn't
+count towards `n_trials`, and it is left out of the analysis tables. `n_trials` then
+means "distinct configurations evaluated". Results from imported, `run` and `refine`
+trials are all reused. If parallel jobs get the same configuration, the tool runs once.
+If the sampler proposes only already-evaluated configurations for a long stretch (it has
+converged, or a fully discrete space is exhausted), the run stops with a warning before
+reaching `n_trials`. Leave it `false` for stochastic tools (random seeds, subsampling):
+there a repeat shows the run-to-run noise.
 
 ## The search space
 
@@ -165,7 +181,8 @@ res.recommendation["best"]; res.front.head()
 - Ideal values must really be best-possible. A warning is raised if any trial beats one.
 - Imported trials (`moptune import`) are used by TPE/GP/random and in the analysis.
   NSGA-II/III only breed from their own generations.
-- `n_trials` counts *completed* trials, and moptune launches no more runs than needed:
+- `n_trials` counts *completed* trials (with `deterministic: true`: completed trials that
+  actually ran the tool), and moptune launches no more runs than needed:
   your tool runs `n_trials` + (number of failed runs) times, even with `n_jobs > n_trials`.
   Failed runs are replaced in a further round, which runs only as many jobs in parallel as
   trials are still missing. After 20 failures in a row (or `2 × n_jobs`, if larger) without a
@@ -175,5 +192,8 @@ res.recommendation["best"]; res.front.head()
   up to (processes − 1) × `n_jobs`.
 - Parameters are numeric: continuous, integer or stepped float. Unordered categorical
   choices (e.g. an algorithm name) are not supported yet.
+- The result cache of `deterministic: true` is per process: with several `moptune run`
+  processes on one study, a configuration that another process evaluated after this one
+  started may be evaluated again.
 - `sampler: qmc` needs scipy (`pip install scipy`); it is not a core dependency.
-- Tests: `pytest` (45 tests, including end-to-end runs on DTLZ2 with continuous and mixed search spaces).
+- Tests: `pytest` (50 tests, including end-to-end runs on DTLZ2 with continuous and mixed search spaces).

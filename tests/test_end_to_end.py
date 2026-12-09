@@ -9,6 +9,10 @@ from conftest import make_cfg
 
 def test_run_resume_refine_analyse(tmp_path):
     cfg = make_cfg(tmp_path, n_trials=120, pop=20)
+    # n_jobs=1 makes the run reproducible for the fixed seed: with parallel jobs the trial order
+    # varies between runs, and |c - 0.5| < 0.1 failed in ~2 of 15 runs (parallelism is tested
+    # in test_trial_budget.py)
+    cfg.search.n_jobs = 1
     study = run(cfg)
     assert n_complete(study) >= 120
     study = run(cfg, n_trials=160)                     # resume towards a larger budget

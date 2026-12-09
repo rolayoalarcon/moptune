@@ -138,6 +138,7 @@ class Command:
     timeout: Optional[float] = None       # seconds
     workdir: Optional[str] = None         # cwd for the command (default: trial dir)
     env: Dict[str, str] = field(default_factory=dict)
+    deterministic: bool = False           # same parameters -> same result: reuse instead of re-running
 
     def validate(self) -> None:
         if not self.args:
@@ -223,7 +224,8 @@ def _from_dict(d: Dict[str, Any], base_dir: Path) -> Config:
             args = shlex.split(args)
         cmd = Command(args=[str(a) for a in args], parse=c.get("parse", "json_stdout"),
                       output_file=c.get("output_file"), timeout=c.get("timeout"),
-                      workdir=c.get("workdir"), env={k: str(v) for k, v in (c.get("env") or {}).items()})
+                      workdir=c.get("workdir"), env={k: str(v) for k, v in (c.get("env") or {}).items()},
+                      deterministic=bool(c.get("deterministic", False)))
         search = Search(**(d.get("search") or {}))
     except KeyError as e:
         raise ConfigError(f"missing required key: {e}") from None
@@ -272,6 +274,8 @@ command:
   # parse: json_file
   # output_file: "{trial_dir}/result.json"
   timeout: 300                   # seconds; a timed-out trial is marked FAIL
+  deterministic: false           # true if the same parameters always give the same result:
+                                 # repeated configurations then reuse the stored result
 
 search:
   strategy: front                # 'front' = map Pareto front; 'compromise' = target the ideal directly
