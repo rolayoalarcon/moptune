@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import warnings
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -20,6 +22,7 @@ log = logging.getLogger("moptune")
 
 OBJ_ATTR = "objectives"   # raw objective values are always stored here (both strategies)
 SRC_ATTR = "source"       # "search" or "import"
+CACHED_ATTR = "cached_from"   # set on trials answered from the cache: uid of the evaluated trial
 
 
 def distributions(cfg: Config) -> Dict[str, BaseDistribution]:
@@ -44,7 +47,7 @@ def compromise_score(cfg: Config, objectives: Dict[str, float]) -> float:
 
     Used as the single search objective when strategy == 'compromise'.
     """
-    z = [o.shortfall(objectives[o.name]) / o.scale for o in cfg.objectives]
+    z = [w * o.shortfall(objectives[o.name]) / o.scale for o, w in zip(cfg.objectives, cfg.weights)]
     return max(z) + cfg.search.rho * sum(z)
 
 
@@ -97,6 +100,9 @@ def load_study(cfg: Config, create: bool = True) -> optuna.Study:
     ints = [p.name for p in cfg.parameters if p.type == "int"]
     if ints:   # only recorded when present, so studies made before int support still match
         spec["int_parameters"] = ints
+    if cfg.search.strategy == "compromise" and not cfg.equal_weights:
+        # the stored trial values depend on the weights; with strategy 'front' they don't
+        spec["weights"] = dict(zip(cfg.objective_names, cfg.weights))
     if stored is None:
         study.set_user_attr("moptune", spec)
     elif stored != spec:
@@ -105,20 +111,88 @@ def load_study(cfg: Config, create: bool = True) -> optuna.Study:
     return study
 
 
-def _make_objective(cfg: Config):
+class ResultCache:
+    """Reuse results of configurations that were already evaluated (command.deterministic).
+
+    Keys are the exact (grid-snapped) parameter values. Seeded from the COMPLETE trials
+    of the given studies (imported, front and refine trials). Thread-safe: if two
+    parallel trials get the same configuration, the tool runs once and the other waits.
+    Results written by *other* processes after this cache was built are not seen.
+    """
+
+    def __init__(self, cfg: Config, studies=()):
+        self.cfg = cfg
+        self._lock = threading.Lock()
+        self._done: Dict[tuple, tuple] = {}         # key -> (objectives, uid of evaluated trial)
+        self._inflight: Dict[tuple, threading.Event] = {}
+        for study, stage, prefix in studies:
+            for t in study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,)):
+                obj = t.user_attrs.get(OBJ_ATTR)
+                if obj is None or CACHED_ATTR in t.user_attrs:
+                    continue
+                pre = "import" if t.user_attrs.get(SRC_ATTR) == "import" else prefix
+                self._done.setdefault(self.key(t.params), (obj, f"{pre}-{t.number}"))
+
+    def key(self, params) -> tuple:
+        return tuple(repr(p.clean(params[p.name])) for p in self.cfg.parameters)
+
+    def __len__(self) -> int:
+        return len(self._done)
+
+    def get_or_evaluate(self, params, uid: str, evaluate_fn):
+        """Return (objectives, uid it came from or None if evaluated now)."""
+        k = self.key(params)
+        while True:
+            with self._lock:
+                if k in self._done:
+                    obj, src = self._done[k]
+                    return dict(obj), src
+                ev = self._inflight.get(k)
+                if ev is None:
+                    self._inflight[k] = threading.Event()
+                    break
+            ev.wait()   # same configuration running in another thread; re-check when it ends
+        try:
+            obj = evaluate_fn()
+        except BaseException:
+            with self._lock:
+                self._inflight.pop(k).set()   # waiters retry the evaluation themselves
+            raise
+        with self._lock:
+            self._done[k] = (obj, uid)
+            self._inflight.pop(k).set()
+        return obj, None
+
+
+def _evaluate_trial(cfg: Config, trial: optuna.Trial, params, tdir: Path, stage: str,
+                    cache: Optional[ResultCache]) -> Dict[str, float]:
+    """stage: uid prefix of this study's trials, e.g. 'front', 'refine' or 'refine_w2-1'."""
+    def ev():
+        try:
+            return evaluate(cfg, params, tdir, trial.number)
+        except EvaluationError as e:
+            trial.set_user_attr("error", str(e))
+            log.warning("%s trial %d failed: %s", stage, trial.number, e)
+            raise
+
+    if cache is None:
+        obj = ev()
+    else:
+        obj, src = cache.get_or_evaluate(params, f"{stage}-{trial.number}", ev)
+        if src is not None:
+            trial.set_user_attr(CACHED_ATTR, src)
+            log.debug("%s trial %d reuses the result of %s", stage, trial.number, src)
+    trial.set_user_attr(OBJ_ATTR, obj)
+    trial.set_user_attr(SRC_ATTR, "search")
+    return obj
+
+
+def _make_objective(cfg: Config, cache: Optional[ResultCache] = None):
     trials_root = cfg.output_dir / "trials"
 
     def objective(trial: optuna.Trial):
         params = suggest_all(cfg, trial)
-        tdir = trials_root / f"{trial.number:06d}"
-        try:
-            obj = evaluate(cfg, params, tdir, trial.number)
-        except EvaluationError as e:
-            trial.set_user_attr("error", str(e))
-            log.warning("trial %d failed: %s", trial.number, e)
-            raise
-        trial.set_user_attr(OBJ_ATTR, obj)
-        trial.set_user_attr(SRC_ATTR, "search")
+        obj = _evaluate_trial(cfg, trial, params, trials_root / f"{trial.number:06d}", "front", cache)
         if cfg.search.strategy == "compromise":
             return compromise_score(cfg, obj)
         return [obj[n] for n in cfg.objective_names]
@@ -127,7 +201,14 @@ def _make_objective(cfg: Config):
 
 
 def n_complete(study: optuna.Study) -> int:
-    return len(study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,)))
+    """COMPLETE trials that count towards the budget, i.e. excluding cache hits."""
+    return sum(CACHED_ATTR not in t.user_attrs
+               for t in study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,)))
+
+
+def n_cached(study: optuna.Study) -> int:
+    return sum(CACHED_ATTR in t.user_attrs
+               for t in study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,)))
 
 
 def _n_failed(study: optuna.Study) -> int:
@@ -135,37 +216,51 @@ def _n_failed(study: optuna.Study) -> int:
 
 
 def optimize_until(study: optuna.Study, objective, target: int, n_jobs: int,
-                   show_progress_bar: bool = False) -> None:
+                   show_progress_bar: bool = False, max_consecutive_cached: int = 100) -> None:
     """Evaluate until `target` COMPLETE trials exist, launching no more trials than needed.
 
     Each round asks Optuna for exactly the number of trials still missing (Optuna then
-    launches exactly that many), with at most that many in parallel; failed trials are
-    topped up in the next round. Without this, Optuna keeps `n_jobs` trials in flight
-    and replaces each finished one until the target is reached, i.e. up to
-    target + n_jobs - 1 tool runs. MaxTrialsCallback additionally stops a round early when
-    other processes working on the same study bring it to the target.
-    Raises RuntimeError if many consecutive trials fail (e.g. a broken command), instead
-    of retrying forever.
+    launches exactly that many), with at most that many in parallel; failed trials and
+    cache hits (which don't count) are topped up in the next round. Without this, Optuna
+    keeps `n_jobs` trials in flight and replaces each finished one until the target is
+    reached, i.e. up to target + n_jobs - 1 tool runs. A callback additionally stops a
+    round early when other processes working on the same study bring it to the target.
+
+    Stops with RuntimeError if many consecutive trials fail (e.g. a broken command),
+    and with a warning if the sampler only re-proposes already evaluated configurations
+    (converged, or a finite discrete space is exhausted).
     """
     max_consecutive_fail = max(20, 2 * n_jobs)
-    consecutive_fail = 0
+    consecutive_fail = consecutive_cached = 0
+
+    def stop_at_target(st: optuna.Study, _trial) -> None:
+        if n_complete(st) >= target:
+            st.stop()
+
     while True:
         remaining = target - n_complete(study)
         if remaining <= 0:
             return
-        before_c, before_f = n_complete(study), _n_failed(study)
+        before = n_complete(study), _n_failed(study), n_cached(study)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", optuna.exceptions.ExperimentalWarning)
             warnings.simplefilter("ignore", FutureWarning)
             study.optimize(objective, n_trials=remaining, n_jobs=min(n_jobs, remaining),
-                           catch=(EvaluationError,),
-                           callbacks=[optuna.study.MaxTrialsCallback(target, states=(TrialState.COMPLETE,))],
+                           catch=(EvaluationError,), callbacks=[stop_at_target],
                            show_progress_bar=show_progress_bar)
-        gained, failed = n_complete(study) - before_c, _n_failed(study) - before_f
+        gained = n_complete(study) - before[0]
+        failed = _n_failed(study) - before[1]
+        cached = n_cached(study) - before[2]
         consecutive_fail = 0 if gained > 0 else consecutive_fail + failed
+        consecutive_cached = 0 if gained > 0 else consecutive_cached + cached
         if consecutive_fail >= max_consecutive_fail:
             raise RuntimeError(f"{consecutive_fail} trials in a row failed; check the command and the "
                                f"stderr.txt files in the trial directories under {study.study_name!r}'s output_dir")
+        if consecutive_cached >= max_consecutive_cached:
+            log.warning("stopping at %d evaluated configurations (target %d): the last %d proposals were all "
+                        "already evaluated, so the search has converged or the (discrete) search space is "
+                        "exhausted", n_complete(study), target, consecutive_cached)
+            return
 
 
 def run(cfg: Config, n_trials: Optional[int] = None, n_jobs: Optional[int] = None,
@@ -179,8 +274,16 @@ def run(cfg: Config, n_trials: Optional[int] = None, n_jobs: Optional[int] = Non
         log.info("study already has %d complete trials (target %d)", done, target)
         return study
     log.info("running: %d complete, target %d, %d parallel job(s)", done, target, jobs)
-    optimize_until(study, _make_objective(cfg), target, jobs, show_progress_bar)
+    cache = None
+    if cfg.command.deterministic:
+        cache = ResultCache(cfg, [(study, "front", "front")] + _refine_studies(cfg))
+    optimize_until(study, _make_objective(cfg, cache), target, jobs, show_progress_bar,
+                   max_consecutive_cached=_max_cached(cfg, jobs))
     return study
+
+
+def _max_cached(cfg: Config, n_jobs: int) -> int:
+    return max(100, 2 * cfg.search.population_size, 4 * n_jobs)
 
 
 def import_results(cfg: Config, table: pd.DataFrame) -> int:
@@ -220,7 +323,27 @@ def import_results(cfg: Config, table: pd.DataFrame) -> int:
 # ------------------------------------------------------------------ refine stage
 
 def refine_study_name(cfg: Config) -> str:
-    return f"{cfg.study_name}__refine"
+    """One refine study per weighting: '<study>__refine' (equal weights), '<study>__refine_w2-1', ..."""
+    return f"{cfg.study_name}__refine{cfg.weights_tag}"
+
+
+def _refine_prefix(cfg: Config, name: str) -> str:
+    return "refine" + name[len(f"{cfg.study_name}__refine"):]
+
+
+def _refine_studies(cfg: Config):
+    """All refine studies of this study (any weighting), oldest first, as (study, 'refine', uid prefix).
+
+    Their evaluations are all valid data for the analysis, whatever weights steered them.
+    """
+    storage = make_storage(cfg)
+    base = f"{cfg.study_name}__refine"
+    summaries = [s for s in optuna.get_all_study_summaries(storage=storage, include_best_trial=False)
+                 if s.study_name == base or s.study_name.startswith(base + "_w")]
+    far = datetime.max
+    summaries.sort(key=lambda s: (s.datetime_start or far, s.study_name))
+    return [(optuna.load_study(study_name=s.study_name, storage=storage), "refine",
+             _refine_prefix(cfg, s.study_name)) for s in summaries]
 
 
 def _study_exists(storage, name: str) -> bool:
@@ -233,7 +356,9 @@ def refine(cfg: Config, n_trials: int = 200, n_jobs: Optional[int] = None, sampl
 
     The normalisation (empirical ideal and nadir of the current Pareto front) is
     frozen from the stage-1 trials, and a single-objective sampler minimises the
-    augmented Chebyshev distance, warm-started at the current best compromise.
+    weighted augmented Chebyshev distance, warm-started at the current best compromise.
+    Each weighting has its own refine study (see refine_study_name), because the
+    region worth refining depends on the weights.
     `n_trials` counts refine trials only; calling again resumes towards it.
     """
     from .analysis import normalise, pareto_mask, shortfalls   # local import: avoid cycle
@@ -253,9 +378,11 @@ def refine(cfg: Config, n_trials: int = 200, n_jobs: Optional[int] = None, sampl
         lo = lo_a.tolist(); rng = np.where(hi_a > lo_a, hi_a - lo_a, 1.0).tolist()
         study = optuna.create_study(study_name=name, storage=storage, direction="minimize")
         study.set_user_attr("lo", lo); study.set_user_attr("rng", rng)
+        study.set_user_attr("weights", dict(zip(cfg.objective_names, cfg.weights)))
 
-    # stage-1 trials scored with the frozen normalisation
-    Z = (D - np.array(lo)) / np.array(rng)
+    # stage-1 trials scored with the frozen normalisation and the weights
+    w = np.array(cfg.weights)
+    Z = (D - np.array(lo)) / np.array(rng) * w
     base_score = Z.max(axis=1) + cfg.search.rho * Z.sum(axis=1)
     dists = distributions(cfg)
     s = cfg.search
@@ -278,23 +405,21 @@ def refine(cfg: Config, n_trials: int = 200, n_jobs: Optional[int] = None, sampl
     study.sampler = smp
 
     lo_v, rng_v = np.array(lo), np.array(rng)
-    trials_root = cfg.output_dir / "trials_refine"
+    prefix = _refine_prefix(cfg, name)
+    trials_root = cfg.output_dir / f"trials_{prefix}"
+    cache = (ResultCache(cfg, [(load_study(cfg, create=False), "front", "front")] + _refine_studies(cfg))
+             if cfg.command.deterministic else None)
 
     def objective(trial: optuna.Trial):
         params = suggest_all(cfg, trial)
-        try:
-            obj = evaluate(cfg, params, trials_root / f"{trial.number:06d}", trial.number)
-        except EvaluationError as e:
-            trial.set_user_attr("error", str(e))
-            log.warning("refine trial %d failed: %s", trial.number, e)
-            raise
-        trial.set_user_attr(OBJ_ATTR, obj)
-        trial.set_user_attr(SRC_ATTR, "search")
+        obj = _evaluate_trial(cfg, trial, params, trials_root / f"{trial.number:06d}", prefix, cache)
         d = np.array([o.shortfall(obj[o.name]) for o in cfg.objectives])
-        z = (d - lo_v) / rng_v
+        z = (d - lo_v) / rng_v * w
         return float(z.max() + s.rho * z.sum())
 
-    optimize_until(study, objective, n_trials, n_jobs or s.n_jobs, show_progress_bar)
+    jobs = n_jobs or s.n_jobs
+    optimize_until(study, objective, n_trials, jobs, show_progress_bar,
+                   max_consecutive_cached=_max_cached(cfg, jobs))
     return study
 
 
@@ -303,15 +428,22 @@ def refine(cfg: Config, n_trials: int = 200, n_jobs: Optional[int] = None, sampl
 STAGE_ORDER = {"import": 0, "front": 1, "refine": 2}
 
 
-def trials_frame(cfg: Config, study: optuna.Study, stage: str = "front") -> pd.DataFrame:
-    """One row per COMPLETE trial: uid, stage, trial number, parameters, raw objectives."""
+def trials_frame(cfg: Config, study: optuna.Study, stage: str = "front",
+                 uid_prefix: Optional[str] = None) -> pd.DataFrame:
+    """One row per COMPLETE, evaluated trial: uid, stage, trial number, parameters, raw objectives.
+
+    Cache hits (command.deterministic) are left out: they repeat a configuration that is
+    already in the table and carry no new information.
+    """
     rows: List[dict] = []
     for t in study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,)):
         obj = t.user_attrs.get(OBJ_ATTR)
-        if obj is None:
+        if obj is None or CACHED_ATTR in t.user_attrs:
             continue
-        st = "import" if t.user_attrs.get(SRC_ATTR) == "import" else stage
-        rows.append({"uid": f"{st}-{t.number}", "stage": st, "trial": t.number,
+        imp = t.user_attrs.get(SRC_ATTR) == "import"
+        st = "import" if imp else stage
+        pre = "import" if imp else (uid_prefix or stage)
+        rows.append({"uid": f"{pre}-{t.number}", "stage": st, "trial": t.number,
                      **clean_params(cfg, t.params),
                      **{n: obj[n] for n in cfg.objective_names}})
     cols = ["uid", "stage", "trial"] + cfg.param_names + cfg.objective_names
@@ -319,14 +451,12 @@ def trials_frame(cfg: Config, study: optuna.Study, stage: str = "front") -> pd.D
 
 
 def all_trials(cfg: Config) -> pd.DataFrame:
-    """Imported + front-search + refine trials, in the order they were obtained ('seq')."""
-    storage = make_storage(cfg)
+    """Imported + front-search + refine trials (all weightings), in the order obtained ('seq')."""
     frames = [trials_frame(cfg, load_study(cfg, create=False), stage="front")]
-    if _study_exists(storage, refine_study_name(cfg)):
-        rs = optuna.load_study(study_name=refine_study_name(cfg), storage=storage)
-        frames.append(trials_frame(cfg, rs, stage="refine"))
-    df = pd.concat(frames, ignore_index=True)
-    df = df.sort_values(["stage", "trial"], key=lambda s: s.map(STAGE_ORDER) if s.name == "stage" else s)
+    frames += [trials_frame(cfg, st, stage=stage, uid_prefix=pre) for st, stage, pre in _refine_studies(cfg)]
+    df = pd.concat([f.assign(_study=i) for i, f in enumerate(frames)], ignore_index=True)
+    df["_stage"] = df["stage"].map(STAGE_ORDER)
+    df = df.sort_values(["_stage", "_study", "trial"], kind="stable").drop(columns=["_stage", "_study"])
     df = df.reset_index(drop=True)
     df.insert(0, "seq", np.arange(len(df)))
     return df

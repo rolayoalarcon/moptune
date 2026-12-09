@@ -67,6 +67,9 @@ def test_clean_values():
 
 def test_mixed_space_run_refine_analyse(tmp_path):
     cfg = mixed_cfg(tmp_path, n_trials=200, pop=20)
+    # n_jobs=1: reproducible for the fixed seed. With parallel jobs the trial order varies, and on
+    # this small budget ~1 in 20 runs ended in a neighbouring grid cell >10 % worse than the optimum
+    cfg.search.n_jobs = 1
     assert n_complete(run(cfg)) >= 200             # the tool exits non-zero on unclean values
     rs = refine(cfg, n_trials=60)                   # WS-CMA-ES with margin on the discrete dims
     df = all_trials(cfg)

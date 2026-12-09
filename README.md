@@ -27,7 +27,23 @@ command:
   # parse: json_file + output_file: "{trial_dir}/res.json"
   timeout: 300
   workdir: "."                # optional; relative to the YAML file. Default: the trial's own directory
+  deterministic: true         # optional: same parameters always give the same result
 ```
+
+**`deterministic: true`** (default `false`): set it if your tool always gives the same
+result for the same parameter values. NSGA-II regularly proposes configurations it has
+already evaluated, because a child can be an unchanged copy of a parent. With discrete
+parameters this is common: in a 500-trial run on a space with two integer parameters
+and one continuous one, 60 of 500 tool runs (12 %) repeated earlier configurations.
+With `deterministic: true`, a repeated configuration reuses the stored result. The
+sampler still sees it as a completed trial, but the tool doesn't run, the repeat doesn't
+count towards `n_trials`, and it is left out of the analysis tables. `n_trials` then
+means "distinct configurations evaluated". Results from imported, `run` and `refine`
+trials are all reused. If parallel jobs get the same configuration, the tool runs once.
+If the sampler proposes only already-evaluated configurations for a long stretch (it has
+converged, or a fully discrete space is exhausted), the run stops with a warning before
+reaching `n_trials`. Leave it `false` for stochastic tools (random seeds, subsampling):
+there a repeat shows the run-to-run noise.
 
 ## The search space
 
@@ -104,6 +120,36 @@ only weakly so. L1 and L2 are reported for comparison. On a concave front (like
 the DTLZ2 example) the L1 winner is a corner, not a compromise: that is a known
 failure of weighted sums, not a bug.
 
+**Weights: when one objective matters more.** Give an objective `weight: w`
+(default 1). The selection metric becomes max wᵢñᵢ + ρ Σ wᵢñᵢ, with the weights
+rescaled to mean 1, so only their ratio matters:
+
+```yaml
+objectives:
+  num_matches:              {direction: maximize, ideal: 94.0, weight: 2}
+  num_multiple_assignments: {direction: minimize, ideal: 0.0}
+```
+
+On a continuous front the weighted Chebyshev compromise is the point where wᵢñᵢ is
+equal for all objectives. With weight 2 on matches, the recommendation therefore
+gives up half as much of the matches range as of the multiple-assignments range.
+For example, on a straight front from (80 matches, 0 MA) to (94, 30), equal weights
+pick 87 / 15, weight 2 picks 89.3 / 20 and weight 4 picks 91.2 / 24. A weight is
+relative to each objective's achievable range on the front, *not* to raw units.
+"2" means "a given fraction of the matches range costs twice as much as the same
+fraction of the MA range", not "one match is worth two multiple assignments".
+
+Weights only affect the *choice* of configuration, not the front search (`run`).
+That search maps the whole front either way, so you can re-run `analyze` with other
+weights at no cost: `moptune analyze config.yaml --weight num_matches=2`. `refine`
+optimises the weighted score, so each weighting gets its own refine study
+(`<study>__refine_w2-1`, trials in `trials_refine_w2-1/`), and `refine --weight ...`
+takes the same override. `analyze` uses the evaluations of every refine study
+whatever weights steered them, because they are all valid data. The robustness check
+perturbs the weights around *your* weights, and `recommendation.json` records the
+weights used. With `strategy: compromise`, the weights enter the search objective
+itself, so changing them on an existing study is refused.
+
 **Stage 2, `refine`: exploit.** NSGA-II samples the compromise region only
 sparsely. `refine` freezes the stage-1 normalisation and minimises the augmented
 Chebyshev distance directly with WS-CMA-ES, which estimates the initial
@@ -118,8 +164,8 @@ uninformative. `analyze` reports:
 - the **near-optimal set**: all front points within `--tol` (default 0.02, i.e. 2 %
   of each trade-off range) of the best score, and their parameter ranges, i.e. how
   precisely the data pin down the configuration;
-- **sensitivity to the weights**: weights drawn from Dirichlet(c, c, c) around
-  equal (c = 10 → SD ≈ 25 % per weight for 3 objectives; c = 1 → uniform over all
+- **sensitivity to the weights**: weights drawn from a Dirichlet distribution around
+  equal, or around your `weight`s (c = 10 → SD ≈ 25 % per weight for 3 objectives; c = 1 → uniform over all
   weightings). It reports the 5–95 % range of the winning parameters. A wide range
   means the answer depends on how strictly you mean "equally important".
 
@@ -165,7 +211,8 @@ res.recommendation["best"]; res.front.head()
 - Ideal values must really be best-possible. A warning is raised if any trial beats one.
 - Imported trials (`moptune import`) are used by TPE/GP/random and in the analysis.
   NSGA-II/III only breed from their own generations.
-- `n_trials` counts *completed* trials, and moptune launches no more runs than needed:
+- `n_trials` counts *completed* trials (with `deterministic: true`: completed trials that
+  actually ran the tool), and moptune launches no more runs than needed:
   your tool runs `n_trials` + (number of failed runs) times, even with `n_jobs > n_trials`.
   Failed runs are replaced in a further round, which runs only as many jobs in parallel as
   trials are still missing. After 20 failures in a row (or `2 × n_jobs`, if larger) without a
@@ -175,5 +222,8 @@ res.recommendation["best"]; res.front.head()
   up to (processes − 1) × `n_jobs`.
 - Parameters are numeric: continuous, integer or stepped float. Unordered categorical
   choices (e.g. an algorithm name) are not supported yet.
+- The result cache of `deterministic: true` is per process: with several `moptune run`
+  processes on one study, a configuration that another process evaluated after this one
+  started may be evaluated again.
 - `sampler: qmc` needs scipy (`pip install scipy`); it is not a core dependency.
-- Tests: `pytest` (45 tests, including end-to-end runs on DTLZ2 with continuous and mixed search spaces).
+- Tests: `pytest` (50 tests, including end-to-end runs on DTLZ2 with continuous and mixed search spaces).
