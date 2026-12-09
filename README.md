@@ -165,8 +165,15 @@ res.recommendation["best"]; res.front.head()
 - Ideal values must really be best-possible. A warning is raised if any trial beats one.
 - Imported trials (`moptune import`) are used by TPE/GP/random and in the analysis.
   NSGA-II/III only breed from their own generations.
-- With `n_jobs > 1`, a few more trials than `n_trials` can complete (in-flight trials finish).
+- `n_trials` counts *completed* trials, and moptune launches no more runs than needed:
+  your tool runs `n_trials` + (number of failed runs) times, even with `n_jobs > n_trials`.
+  Failed runs are replaced in a further round, which runs only as many jobs in parallel as
+  trials are still missing. After 20 failures in a row (or `2 × n_jobs`, if larger) without a
+  single success, `run`/`refine` stop with an error instead of retrying forever.
+- With several `moptune run` processes on one study, each can finish the trials it has
+  already started once the shared total is reached, so the total can exceed `n_trials` by
+  up to (processes − 1) × `n_jobs`.
 - Parameters are numeric: continuous, integer or stepped float. Unordered categorical
   choices (e.g. an algorithm name) are not supported yet.
 - `sampler: qmc` needs scipy (`pip install scipy`); it is not a core dependency.
-- Tests: `pytest` (39 tests, including end-to-end runs on DTLZ2 with continuous and mixed search spaces).
+- Tests: `pytest` (45 tests, including end-to-end runs on DTLZ2 with continuous and mixed search spaces).

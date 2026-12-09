@@ -130,6 +130,44 @@ def n_complete(study: optuna.Study) -> int:
     return len(study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,)))
 
 
+def _n_failed(study: optuna.Study) -> int:
+    return len(study.get_trials(deepcopy=False, states=(TrialState.FAIL,)))
+
+
+def optimize_until(study: optuna.Study, objective, target: int, n_jobs: int,
+                   show_progress_bar: bool = False) -> None:
+    """Evaluate until `target` COMPLETE trials exist, launching no more trials than needed.
+
+    Each round asks Optuna for exactly the number of trials still missing (Optuna then
+    launches exactly that many), with at most that many in parallel; failed trials are
+    topped up in the next round. Without this, Optuna keeps `n_jobs` trials in flight
+    and replaces each finished one until the target is reached, i.e. up to
+    target + n_jobs - 1 tool runs. MaxTrialsCallback additionally stops a round early when
+    other processes working on the same study bring it to the target.
+    Raises RuntimeError if many consecutive trials fail (e.g. a broken command), instead
+    of retrying forever.
+    """
+    max_consecutive_fail = max(20, 2 * n_jobs)
+    consecutive_fail = 0
+    while True:
+        remaining = target - n_complete(study)
+        if remaining <= 0:
+            return
+        before_c, before_f = n_complete(study), _n_failed(study)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", optuna.exceptions.ExperimentalWarning)
+            warnings.simplefilter("ignore", FutureWarning)
+            study.optimize(objective, n_trials=remaining, n_jobs=min(n_jobs, remaining),
+                           catch=(EvaluationError,),
+                           callbacks=[optuna.study.MaxTrialsCallback(target, states=(TrialState.COMPLETE,))],
+                           show_progress_bar=show_progress_bar)
+        gained, failed = n_complete(study) - before_c, _n_failed(study) - before_f
+        consecutive_fail = 0 if gained > 0 else consecutive_fail + failed
+        if consecutive_fail >= max_consecutive_fail:
+            raise RuntimeError(f"{consecutive_fail} trials in a row failed; check the command and the "
+                               f"stderr.txt files in the trial directories under {study.study_name!r}'s output_dir")
+
+
 def run(cfg: Config, n_trials: Optional[int] = None, n_jobs: Optional[int] = None,
         show_progress_bar: bool = False) -> optuna.Study:
     """Run (or resume) the search until `n_trials` COMPLETE trials exist in the study."""
@@ -141,11 +179,7 @@ def run(cfg: Config, n_trials: Optional[int] = None, n_jobs: Optional[int] = Non
         log.info("study already has %d complete trials (target %d)", done, target)
         return study
     log.info("running: %d complete, target %d, %d parallel job(s)", done, target, jobs)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", optuna.exceptions.ExperimentalWarning)
-        study.optimize(_make_objective(cfg), n_trials=None, n_jobs=jobs, catch=(EvaluationError,),
-                       callbacks=[optuna.study.MaxTrialsCallback(target, states=(TrialState.COMPLETE,))],
-                       show_progress_bar=show_progress_bar)
+    optimize_until(study, _make_objective(cfg), target, jobs, show_progress_bar)
     return study
 
 
@@ -260,13 +294,7 @@ def refine(cfg: Config, n_trials: int = 200, n_jobs: Optional[int] = None, sampl
         z = (d - lo_v) / rng_v
         return float(z.max() + s.rho * z.sum())
 
-    if n_complete(study) < n_trials:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", optuna.exceptions.ExperimentalWarning)
-            warnings.simplefilter("ignore", FutureWarning)
-            study.optimize(objective, n_trials=None, n_jobs=n_jobs or s.n_jobs, catch=(EvaluationError,),
-                           callbacks=[optuna.study.MaxTrialsCallback(n_trials, states=(TrialState.COMPLETE,))],
-                           show_progress_bar=show_progress_bar)
+    optimize_until(study, objective, n_trials, n_jobs or s.n_jobs, show_progress_bar)
     return study
 
 
