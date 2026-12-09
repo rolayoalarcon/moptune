@@ -9,6 +9,7 @@ import keyword
 import math
 import shlex
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -17,26 +18,96 @@ import yaml
 SAMPLERS = ("nsga2", "nsga3", "tpe", "random", "qmc", "gp", "cmaes")
 STRATEGIES = ("front", "compromise")
 PARSERS = ("json_stdout", "json_file")
+PARAM_TYPES = ("float", "int")
 
 
 class ConfigError(ValueError):
     """Raised for an invalid configuration file."""
 
 
+def _decimals(x: float) -> int:
+    """Number of decimal places in the shortest repr of x (0.05 -> 2, 1e-4 -> 4, 3.0 -> 0)."""
+    e = Decimal(repr(float(x))).normalize().as_tuple().exponent
+    return max(0, -int(e))
+
+
 @dataclass
 class Parameter:
+    """One search dimension.
+
+    type 'float' without step : continuous on [low, high] (optionally log-scaled).
+    type 'float' with step    : discrete grid low, low + step, ..., high (ordered, numeric).
+    type 'int'                : integers low, low + step, ..., high (step defaults to 1).
+    Discrete parameters stay ordered numeric dimensions (not categorical), so every
+    sampler can still exploit "3 is between 2 and 4".
+    """
     name: str
     low: float
     high: float
     log: bool = False
+    type: str = "float"
+    step: Optional[float] = None
+
+    @property
+    def discrete(self) -> bool:
+        return self.type == "int" or self.step is not None
 
     def validate(self) -> None:
         if not self.name.isidentifier() or keyword.iskeyword(self.name):
             raise ConfigError(f"parameter name {self.name!r} must be a valid identifier")
+        if self.type not in PARAM_TYPES:
+            raise ConfigError(f"parameter {self.name!r}: type must be one of {PARAM_TYPES}")
         if not (math.isfinite(self.low) and math.isfinite(self.high)) or self.low >= self.high:
             raise ConfigError(f"parameter {self.name!r}: need finite low < high")
         if self.log and self.low <= 0:
             raise ConfigError(f"parameter {self.name!r}: log scale requires low > 0")
+        if self.step is not None:
+            if not (math.isfinite(self.step) and self.step > 0):
+                raise ConfigError(f"parameter {self.name!r}: step must be > 0")
+            if self.log:
+                raise ConfigError(f"parameter {self.name!r}: log and step cannot be combined")
+        if self.type == "int":
+            vals = [self.low, self.high] + ([self.step] if self.step is not None else [])
+            if any(v != int(v) for v in vals):
+                raise ConfigError(f"parameter {self.name!r}: int parameters need integer low/high/step")
+        if self.step is not None:
+            k = (self.high - self.low) / self.step
+            if abs(k - round(k)) > 1e-9:
+                raise ConfigError(f"parameter {self.name!r}: high - low must be a multiple of step")
+
+    def distribution(self):
+        from optuna.distributions import FloatDistribution, IntDistribution
+        if self.type == "int":
+            return IntDistribution(int(self.low), int(self.high), log=self.log, step=int(self.step or 1))
+        return FloatDistribution(self.low, self.high, log=self.log, step=self.step)
+
+    def suggest(self, trial):
+        """Sample this parameter in an optuna trial; returns the clean value passed to the tool."""
+        if self.type == "int":
+            return trial.suggest_int(self.name, int(self.low), int(self.high),
+                                     step=int(self.step or 1), log=self.log)
+        return self.clean(trial.suggest_float(self.name, self.low, self.high, step=self.step, log=self.log))
+
+    def clean(self, v):
+        """Exact grid value for discrete parameters (int, or float without round-off such as
+        0.30000000000000004); continuous values are returned unchanged as float."""
+        if self.type == "int":
+            return int(round(float(v)))
+        v = float(v)
+        if self.step is None:
+            return v
+        k = round((v - self.low) / self.step)
+        return round(self.low + k * self.step, max(_decimals(self.low), _decimals(self.step)))
+
+    def contains(self, v: float) -> bool:
+        """Is v inside [low, high] and (for discrete parameters) on the grid?"""
+        v = float(v)
+        if not (math.isfinite(v) and self.low <= v <= self.high):
+            return False
+        if not self.discrete:
+            return True
+        k = (v - self.low) / (self.step or 1)
+        return abs(k - round(k)) < 1e-8
 
 
 @dataclass
@@ -139,7 +210,9 @@ class Config:
 
 def _from_dict(d: Dict[str, Any], base_dir: Path) -> Config:
     try:
-        params = [Parameter(name=k, low=float(v["low"]), high=float(v["high"]), log=bool(v.get("log", False)))
+        params = [Parameter(name=k, low=float(v["low"]), high=float(v["high"]), log=bool(v.get("log", False)),
+                            type=str(v.get("type", "float")),
+                            step=None if v.get("step") is None else float(v["step"]))
                   for k, v in d["parameters"].items()]
         objs = [Objective(name=k, direction=v["direction"], ideal=float(v["ideal"]),
                           scale=None if v.get("scale") is None else float(v["scale"]))
@@ -180,10 +253,11 @@ TEMPLATE = """\
 study_name: my_study
 output_dir: moptune_out          # study storage, per-trial logs and analysis results
 
-parameters:                      # continuous search space
-  a: {low: 0.1, high: 1.0}
-  b: {low: 1.0, high: 10.0}
-  c: {low: 0.01, high: 10.0, log: true}
+parameters:
+  a: {low: 0.1, high: 1.0}                  # continuous
+  b: {low: 1.0, high: 10.0, step: 0.5}      # discrete grid 1.0, 1.5, ..., 10.0
+  c: {low: 0.01, high: 10.0, log: true}     # continuous, log-scaled
+  k: {type: int, low: 2, high: 50}          # integers 2..50 (optional step; log: true allowed)
 
 objectives:                      # 'ideal' = best possible value (reference point)
   obj1: {direction: minimize, ideal: 0.0}
@@ -193,7 +267,7 @@ objectives:                      # 'ideal' = best possible value (reference poin
 
 command:
   # argv list; placeholders: {<param>}, {trial_dir}, {trial_number}
-  args: ["my_tool", "--a", "{a}", "--b", "{b}", "--c", "{c}"]
+  args: ["my_tool", "--a", "{a}", "--b", "{b}", "--c", "{c}", "--k", "{k}"]
   parse: json_stdout             # last non-empty stdout line is a JSON object {obj1: .., ...}
   # parse: json_file
   # output_file: "{trial_dir}/result.json"

@@ -173,7 +173,7 @@ def analyse(cfg: Config, df: pd.DataFrame, concentration: float = 10.0, n_draws:
 
     def row_summary(r: pd.Series) -> Dict:
         return {"uid": str(r["uid"]),
-                "parameters": {p: float(r[p]) for p in pnames},
+                "parameters": {q.name: q.clean(r[q.name]) for q in cfg.parameters},
                 "objectives": {n: float(r[n]) for n in names},
                 "shortfall_from_ideal": {n: float(r[f"d_{n}"]) for n in names},
                 "normalised_shortfall": {n: float(r[f"n_{n}"]) for n in names},

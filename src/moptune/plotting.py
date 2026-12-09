@@ -69,14 +69,24 @@ def parameters_vs_score(cfg: Config, a: Analysis, path: Path) -> None:
     t, f = a.table, a.front
     best = a.recommendation["best"]["parameters"]
     ycap = np.quantile(t["augCheb"], 0.98)
+    rng = np.random.default_rng(0)
     for ax, p in zip(axes[0], ps):
-        ax.scatter(t[p], t["augCheb"].clip(upper=ycap), s=6, c=GREY, alpha=0.5, lw=0)
+        q = next(q for q in cfg.parameters if q.name == p)
+        # discrete parameters with few levels: jitter x by +-20 % of a step so stacked trials stay visible
+        step = (q.step or 1) if q.discrete else None
+        few = step is not None and not q.log and (q.high - q.low) / step <= 40
+
+        def x(frame):
+            v = frame[p].to_numpy(float)
+            return v + rng.uniform(-0.2, 0.2, len(v)) * step if few else v
+
+        ax.scatter(x(t), t["augCheb"].clip(upper=ycap), s=6, c=GREY, alpha=0.5, lw=0)
         r = t[t["stage"] == "refine"] if "stage" in t else t.iloc[:0]
         if len(r):
-            ax.scatter(r[p], r["augCheb"].clip(upper=ycap), s=8, c=REFINE, alpha=0.7, lw=0)
-        ax.scatter(f[p], f["augCheb"], s=12, c=FRONT, lw=0)
+            ax.scatter(x(r), r["augCheb"].clip(upper=ycap), s=8, c=REFINE, alpha=0.7, lw=0)
+        ax.scatter(x(f), f["augCheb"], s=12, c=FRONT, lw=0)
         ax.axvline(best[p], color=BEST, lw=1.2, ls="--")
-        if next(q for q in cfg.parameters if q.name == p).log:
+        if q.log:
             ax.set_xscale("log")
         ax.set_xlabel(p); _style(ax)
     axes[0][0].set_ylabel("augmented Chebyshev distance\n(lower = better compromise)")

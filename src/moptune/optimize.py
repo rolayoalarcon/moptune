@@ -10,7 +10,7 @@ from typing import Dict, List, Optional
 import numpy as np
 import optuna
 import pandas as pd
-from optuna.distributions import FloatDistribution
+from optuna.distributions import BaseDistribution
 from optuna.trial import TrialState
 
 from .config import Config
@@ -22,8 +22,21 @@ OBJ_ATTR = "objectives"   # raw objective values are always stored here (both st
 SRC_ATTR = "source"       # "search" or "import"
 
 
-def distributions(cfg: Config) -> Dict[str, FloatDistribution]:
-    return {p.name: FloatDistribution(p.low, p.high, log=p.log) for p in cfg.parameters}
+def distributions(cfg: Config) -> Dict[str, BaseDistribution]:
+    return {p.name: p.distribution() for p in cfg.parameters}
+
+
+def suggest_all(cfg: Config, trial: optuna.Trial) -> Dict[str, object]:
+    return {p.name: p.suggest(trial) for p in cfg.parameters}
+
+
+def clean_params(cfg: Config, row) -> Dict[str, object]:
+    """Parameter values from a table row / dict, snapped to each parameter's exact grid."""
+    return {p.name: p.clean(row[p.name]) for p in cfg.parameters}
+
+
+def _has_discrete(cfg: Config) -> bool:
+    return any(p.discrete for p in cfg.parameters)
 
 
 def compromise_score(cfg: Config, objectives: Dict[str, float]) -> float:
@@ -55,7 +68,8 @@ def make_sampler(cfg: Config) -> optuna.samplers.BaseSampler:
         return optuna.samplers.GPSampler(seed=s.seed, n_startup_trials=s.n_startup_trials,
                                          deterministic_objective=True)
     if s.sampler == "cmaes":
-        return optuna.samplers.CmaEsSampler(seed=s.seed)
+        # CMA-ES with margin keeps discrete dimensions from collapsing onto a single value
+        return optuna.samplers.CmaEsSampler(seed=s.seed, with_margin=_has_discrete(cfg))
     raise ValueError(s.sampler)
 
 
@@ -80,6 +94,9 @@ def load_study(cfg: Config, create: bool = True) -> optuna.Study:
         study = optuna.load_study(study_name=cfg.study_name, storage=storage, sampler=make_sampler(cfg))
     stored = study.user_attrs.get("moptune")
     spec = {"strategy": cfg.search.strategy, "parameters": cfg.param_names, "objectives": cfg.objective_names}
+    ints = [p.name for p in cfg.parameters if p.type == "int"]
+    if ints:   # only recorded when present, so studies made before int support still match
+        spec["int_parameters"] = ints
     if stored is None:
         study.set_user_attr("moptune", spec)
     elif stored != spec:
@@ -90,10 +107,9 @@ def load_study(cfg: Config, create: bool = True) -> optuna.Study:
 
 def _make_objective(cfg: Config):
     trials_root = cfg.output_dir / "trials"
-    dists = distributions(cfg)
 
     def objective(trial: optuna.Trial):
-        params = {name: trial.suggest_float(name, d.low, d.high, log=d.log) for name, d in dists.items()}
+        params = suggest_all(cfg, trial)
         tdir = trials_root / f"{trial.number:06d}"
         try:
             obj = evaluate(cfg, params, tdir, trial.number)
@@ -137,7 +153,8 @@ def import_results(cfg: Config, table: pd.DataFrame) -> int:
     """Add already-evaluated configurations (e.g. an earlier grid) as COMPLETE trials.
 
     The table needs one column per parameter and per objective. Rows with
-    out-of-bounds parameters or non-finite objectives are skipped.
+    out-of-bounds or off-grid parameters (for int / stepped parameters) or
+    non-finite objectives are skipped.
     Note: imported trials are used by TPE/GP/random and by the analysis, but
     NSGA-II/III only breed from their own generations.
     """
@@ -148,11 +165,12 @@ def import_results(cfg: Config, table: pd.DataFrame) -> int:
     dists = distributions(cfg)
     added = 0
     for _, row in table.iterrows():
-        params = {n: float(row[n]) for n in cfg.param_names}
+        raw = {n: row[n] for n in cfg.param_names}
         obj = {n: float(row[n]) for n in cfg.objective_names}
-        if not all(dists[n].low <= v <= dists[n].high for n, v in params.items()):
-            log.warning("skipping row with out-of-bounds parameters: %s", params)
+        if not all(p.contains(raw[p.name]) for p in cfg.parameters):
+            log.warning("skipping row with out-of-bounds or off-grid parameters: %s", raw)
             continue
+        params = clean_params(cfg, raw)
         if not all(math.isfinite(v) for v in obj.values()):
             log.warning("skipping row with non-finite objectives: %s", obj)
             continue
@@ -209,18 +227,18 @@ def refine(cfg: Config, n_trials: int = 200, n_jobs: Optional[int] = None, sampl
     s = cfg.search
     if sampler == "cmaes":
         # WS-CMA-ES: initial mean/covariance estimated from the best-scoring stage-1 trials
-        source = [optuna.trial.create_trial(params={p: float(r[p]) for p in cfg.param_names},
-                                            distributions=dists, value=float(v))
+        source = [optuna.trial.create_trial(params=clean_params(cfg, r), distributions=dists, value=float(v))
                   for (_, r), v in zip(base.iterrows(), base_score)]
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", optuna.exceptions.ExperimentalWarning)
             smp = optuna.samplers.CmaEsSampler(source_trials=source, seed=s.seed, n_startup_trials=0,
-                                               warn_independent_sampling=False)
+                                               warn_independent_sampling=False,
+                                               with_margin=_has_discrete(cfg))
     elif sampler == "tpe":
         smp = optuna.samplers.TPESampler(seed=s.seed, multivariate=True, n_startup_trials=10)
         if len(study.trials) == 0:
             best = base.iloc[int(np.argmin(base_score))]
-            study.enqueue_trial({p: float(best[p]) for p in cfg.param_names})
+            study.enqueue_trial(clean_params(cfg, best))
     else:
         raise ValueError("refine sampler must be 'cmaes' or 'tpe'")
     study.sampler = smp
@@ -229,7 +247,7 @@ def refine(cfg: Config, n_trials: int = 200, n_jobs: Optional[int] = None, sampl
     trials_root = cfg.output_dir / "trials_refine"
 
     def objective(trial: optuna.Trial):
-        params = {n: trial.suggest_float(n, d.low, d.high, log=d.log) for n, d in dists.items()}
+        params = suggest_all(cfg, trial)
         try:
             obj = evaluate(cfg, params, trials_root / f"{trial.number:06d}", trial.number)
         except EvaluationError as e:
@@ -266,7 +284,7 @@ def trials_frame(cfg: Config, study: optuna.Study, stage: str = "front") -> pd.D
             continue
         st = "import" if t.user_attrs.get(SRC_ATTR) == "import" else stage
         rows.append({"uid": f"{st}-{t.number}", "stage": st, "trial": t.number,
-                     **{n: t.params[n] for n in cfg.param_names},
+                     **clean_params(cfg, t.params),
                      **{n: obj[n] for n in cfg.objective_names}})
     cols = ["uid", "stage", "trial"] + cfg.param_names + cfg.objective_names
     return pd.DataFrame(rows, columns=cols)
