@@ -10,7 +10,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
-from .analysis import Analysis  # noqa: E402
+from .analysis import METRIC_LABELS, Analysis  # noqa: E402
 from .config import Config  # noqa: E402
 
 GREY, FRONT, BEST, IDEAL, REFINE = "#b5b5b5", "#2a6f97", "#d62828", "#111111", "#e09f3e"
@@ -49,7 +49,8 @@ def parallel_front(cfg: Config, a: Analysis, path: Path) -> None:
     cols = [f"n_{n}" for n in names]
     x = np.arange(len(names))
     fig, ax = plt.subplots(figsize=(1.8 * len(names) + 2.5, 4.2))
-    vals = f["augCheb"].to_numpy()
+    m = a.recommendation.get("selection_metric", "augCheb")
+    vals = f[m].to_numpy()
     norm = plt.Normalize(vals.min(), vals.max())
     cmap = plt.get_cmap("viridis_r")
     for i in np.argsort(-vals):       # draw worst first, best on top
@@ -58,7 +59,7 @@ def parallel_front(cfg: Config, a: Analysis, path: Path) -> None:
     ax.set_xticks(x, names); ax.set_ylabel("normalised shortfall\n(0 = best on front, 1 = nadir)")
     ax.set_ylim(-0.03, 1.03); _style(ax); ax.legend(frameon=False, fontsize=8)
     sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
-    fig.colorbar(sm, ax=ax, label="augmented Chebyshev distance")
+    fig.colorbar(sm, ax=ax, label=METRIC_LABELS[m])
     ax.set_title("Pareto front, normalised", fontsize=11)
     fig.tight_layout(); fig.savefig(path, dpi=150); plt.close(fig)
 
@@ -68,7 +69,8 @@ def parameters_vs_score(cfg: Config, a: Analysis, path: Path) -> None:
     fig, axes = plt.subplots(1, len(ps), figsize=(3.8 * len(ps), 3.6), squeeze=False, sharey=True)
     t, f = a.table, a.front
     best = a.recommendation["best"]["parameters"]
-    ycap = np.quantile(t["augCheb"], 0.98)
+    m = a.recommendation.get("selection_metric", "augCheb")
+    ycap = np.quantile(t[m], 0.98)
     rng = np.random.default_rng(0)
     for ax, p in zip(axes[0], ps):
         q = next(q for q in cfg.parameters if q.name == p)
@@ -80,16 +82,16 @@ def parameters_vs_score(cfg: Config, a: Analysis, path: Path) -> None:
             v = frame[p].to_numpy(float)
             return v + rng.uniform(-0.2, 0.2, len(v)) * step if few else v
 
-        ax.scatter(x(t), t["augCheb"].clip(upper=ycap), s=6, c=GREY, alpha=0.5, lw=0)
+        ax.scatter(x(t), t[m].clip(upper=ycap), s=6, c=GREY, alpha=0.5, lw=0)
         r = t[t["stage"] == "refine"] if "stage" in t else t.iloc[:0]
         if len(r):
-            ax.scatter(x(r), r["augCheb"].clip(upper=ycap), s=8, c=REFINE, alpha=0.7, lw=0)
-        ax.scatter(x(f), f["augCheb"], s=12, c=FRONT, lw=0)
+            ax.scatter(x(r), r[m].clip(upper=ycap), s=8, c=REFINE, alpha=0.7, lw=0)
+        ax.scatter(x(f), f[m], s=12, c=FRONT, lw=0)
         ax.axvline(best[p], color=BEST, lw=1.2, ls="--")
         if q.log:
             ax.set_xscale("log")
         ax.set_xlabel(p); _style(ax)
-    axes[0][0].set_ylabel("augmented Chebyshev distance\n(lower = better compromise)")
+    axes[0][0].set_ylabel(f"{METRIC_LABELS[m]}\n(lower = better compromise)")
     fig.suptitle("Where the good compromises are in parameter space", fontsize=11)
     fig.tight_layout(); fig.savefig(path, dpi=150); plt.close(fig)
 
@@ -97,8 +99,9 @@ def parameters_vs_score(cfg: Config, a: Analysis, path: Path) -> None:
 def convergence(a: Analysis, path: Path) -> None:
     c = a.convergence
     fig, axes = plt.subplots(1, 2, figsize=(9, 3.6))
-    axes[0].plot(c["n_trials"], c["best_augCheb"], color=FRONT)
-    axes[0].set_ylabel("best augmented Chebyshev")
+    m = a.recommendation.get("selection_metric", "augCheb")
+    axes[0].plot(c["n_trials"], c[f"best_{m}"], color=FRONT)
+    axes[0].set_ylabel(f"best {METRIC_LABELS[m]}")
     axes[1].plot(c["n_trials"], c["hypervolume"], color=FRONT)
     axes[1].set_ylabel("hypervolume (normalised)")
     n_pre = int((a.table["stage"] != "refine").sum()) if "stage" in a.table else len(a.table)

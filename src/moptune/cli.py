@@ -11,7 +11,7 @@ import optuna
 import pandas as pd
 
 from .analysis import analyse
-from .config import TEMPLATE, load_config
+from .config import SELECTION_METRICS, TEMPLATE, load_config
 from .optimize import all_trials, import_results, n_cached, n_complete, refine, run, trials_frame
 
 
@@ -25,14 +25,21 @@ def _summary(rec: dict) -> str:
     w = rec.get("weights", {})
     if len(set(w.values())) > 1:
         lines.append("Weights (mean 1): " + ", ".join(f"{k} = {v:.3g}" for k, v in w.items()))
-    lines.append(f"Recommended configuration ({b['uid']}):")
+    m0 = rec.get("selection_metric", "augCheb")
+    lines.append(f"Recommended configuration ({b['uid']}, selected by {m0}):")
     lines += [f"  {k} = {v:.6g}" for k, v in b["parameters"].items()]
     lines.append("Objectives   value   (shortfall from ideal | normalised: 0 = best on front, 1 = nadir)")
     for k, v in b["objectives"].items():
         lines.append(f"  {k} = {v:.6g}   ({b['shortfall_from_ideal'][k]:.4g} | {b['normalised_shortfall'][k]:.3f})")
-    g = rec["augCheb_gap_of_other_metric_winners"]
-    lines.append("Winners under L2 / L1 are worse in augCheb by "
-                 f"{g['L2']:.3g} / {g['L1']:.3g} (normalised units)")
+    m = rec.get("selection_metric", "augCheb")
+    others = [x for x in ("augCheb", "L2", "L1") if x != m]
+    g = rec.get("selection_metric_gap_of_other_metric_winners", rec["augCheb_gap_of_other_metric_winners"])
+    lines.append(f"Winners under {' / '.join(others)} are worse in {m} by "
+                 + " / ".join(f"{g[x]:.3g}" for x in others) + " (normalised units)")
+    if rec.get("best_is_front_corner") and m != "augCheb":
+        best_for = [k for k, v in b["normalised_shortfall"].items() if v <= 1e-12]
+        lines.append(f"Note: the {m} choice is an end point of the front (best achieved {', '.join(best_for)}). "
+                     "Weighted sums often jump to such corners; compare with --metric augCheb.")
     no = rec["near_optimal"]
     lines.append(f"Near-optimal set (within {no['tolerance']:g} of best): {no['n']} configurations")
     lines.append(f"  {_fmt_range(no['parameter_range'])}")
@@ -76,6 +83,8 @@ def main(argv=None) -> int:
     p.add_argument("--progress", action="store_true")
     p.add_argument("--weight", type=_weights_arg, action="append", default=[], metavar="OBJECTIVE=W",
                    help="override an objective's weight (repeatable); each weighting gets its own refine study")
+    p.add_argument("--metric", choices=SELECTION_METRICS,
+                   help="selection metric to optimise (overrides search.selection_metric)")
 
     p = sub.add_parser("import", help="add already-evaluated configurations from a CSV")
     p.add_argument("config"); p.add_argument("csv")
@@ -90,6 +99,8 @@ def main(argv=None) -> int:
     p.add_argument("--no-plots", action="store_true")
     p.add_argument("--weight", type=_weights_arg, action="append", default=[], metavar="OBJECTIVE=W",
                    help="override an objective's weight (repeatable), e.g. --weight num_matches=2")
+    p.add_argument("--metric", choices=SELECTION_METRICS,
+                   help="selection metric for the recommendation (overrides search.selection_metric)")
 
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING,
@@ -109,6 +120,8 @@ def main(argv=None) -> int:
     cfg = load_config(a.config)
     if getattr(a, "weight", None):
         cfg.set_weights(dict(a.weight))
+    if getattr(a, "metric", None):
+        cfg.search.selection_metric = a.metric
     if a.cmd == "run":
         study = run(cfg, n_trials=a.n_trials, n_jobs=a.n_jobs, show_progress_bar=a.progress)
         df = trials_frame(cfg, study)

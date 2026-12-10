@@ -161,6 +161,33 @@ only weakly so. L1 and L2 are reported for comparison. On a concave front (like
 the DTLZ2 example) the L1 winner is a corner, not a compromise: that is a known
 failure of weighted sums, not a bug.
 
+**Choosing the selection metric: `search.selection_metric`.** augCheb is the default
+and the recommended choice. `L1` (weighted sum Σ wᵢñᵢ) and `L2` (√Σ wᵢñᵢ²) can be
+selected instead, in the config or per command with `--metric L1`:
+
+```yaml
+search:
+  selection_metric: L1     # augCheb (default) | L1 | L2
+```
+
+The metric picks the recommended configuration and defines the near-optimal set
+(`--tol` is in units of the chosen metric), the weight-robustness check, the
+convergence curve (`best_<metric>`) and the plot colouring. `recommendation.json`
+always reports the winners under all three metrics (`per_metric`) and records which
+one was used (`selection_metric`). `refine` optimises the chosen metric, with one
+refine study per metric and weighting (`<study>__refine_L1`, `..._w2-1_L1`). With
+`strategy: compromise`, the metric is the search objective, so changing it on an
+existing study is refused.
+
+L1 is the right choice when you think in a fixed exchange rate between objectives: it
+picks the front point where the front's slope equals the weight ratio. It only reaches
+points on the convex hull of the front, though. On a concave or staircase-shaped front
+it tends to jump to an end point, and a small weight change can flip it to the other
+end. When the L1 (or L2) choice is an end point of the front, `analyze` says so. On the
+arraylib example, equal weights give 70 matches / 52 multiple assignments with augCheb,
+77 / 58 with L2 and 89 / 75 with L1. Under perturbed weights, L1 gives only 4 distinct
+winners, against 17 for augCheb: its choice sits at a few points near the high-matches end.
+
 **Weights: when one objective matters more.** Give an objective `weight: w`
 (default 1). The selection metric becomes max wᵢñᵢ + ρ Σ wᵢñᵢ, with the weights
 rescaled to mean 1, so only their ratio matters:
@@ -267,4 +294,4 @@ res.recommendation["best"]; res.front.head()
   processes on one study, a configuration that another process evaluated after this one
   started may be evaluated again.
 - `sampler: qmc` needs scipy (`pip install scipy`); it is not a core dependency.
-- Tests: `pytest` (62 tests, including end-to-end runs on DTLZ2 with continuous and mixed search spaces).
+- Tests: `pytest` (72 tests, including end-to-end runs on DTLZ2 with continuous and mixed search spaces).

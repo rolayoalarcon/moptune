@@ -17,6 +17,8 @@ import pandas as pd
 from .config import Config
 
 METRICS = ("augCheb", "L2", "L1")
+METRIC_LABELS = {"augCheb": "augmented Chebyshev distance", "L1": "weighted sum (L1)",
+                 "L2": "weighted Euclidean distance (L2)"}
 
 
 # ---------------------------------------------------------------- core maths
@@ -74,7 +76,7 @@ def scores(N: np.ndarray, weights: Optional[np.ndarray] = None, rho: float = 1e-
 
 def weight_stability(N_front: np.ndarray, concentration: float = 10.0, n_draws: int = 5000,
                      rho: float = 1e-3, seed: Optional[int] = 0,
-                     weights: Optional[np.ndarray] = None) -> np.ndarray:
+                     weights: Optional[np.ndarray] = None, metric: str = "augCheb") -> np.ndarray:
     """P(best) for each front point when the weights are perturbed around `weights`.
 
     Weights are drawn as k * Dirichlet(concentration * k * p), p = weights / sum(weights),
@@ -87,9 +89,16 @@ def weight_stability(N_front: np.ndarray, concentration: float = 10.0, n_draws: 
     k = N_front.shape[1]
     p = np.full(k, 1.0 / k) if weights is None else np.asarray(weights, float) / np.sum(weights)
     W = rng.dirichlet(concentration * k * p, size=n_draws) * k     # (draws, k)
-    # scores for all draws at once: (draws, points)
+    # scores for all draws at once: (draws, points); same formulas as scores()
     WN = W[:, None, :] * N_front[None, :, :]
-    S = WN.max(axis=2) + rho * WN.sum(axis=2)
+    if metric == "augCheb":
+        S = WN.max(axis=2) + rho * WN.sum(axis=2)
+    elif metric == "L1":
+        S = WN.sum(axis=2)
+    elif metric == "L2":
+        S = np.sqrt((WN * N_front[None, :, :]).sum(axis=2))
+    else:
+        raise ValueError(metric)
     winners = S.argmin(axis=1)
     return np.bincount(winners, minlength=N_front.shape[0]) / n_draws
 
@@ -174,8 +183,10 @@ def analyse(cfg: Config, df: pd.DataFrame, concentration: float = 10.0, n_draws:
     table["pareto"] = mask
     for m, v in S.items():
         table[m] = v
-    front = table[table["pareto"]].sort_values("augCheb").reset_index(drop=True)
-    best_aug = float(front["augCheb"].iloc[0])
+    metric = cfg.search.selection_metric
+    front = table[table["pareto"]].sort_values(metric, kind="stable").reset_index(drop=True)
+    best_aug = float(front["augCheb"].min())
+    best_score = float(front[metric].iloc[0])
 
     def row_summary(r: pd.Series) -> Dict:
         return {"uid": str(r["uid"]),
@@ -186,15 +197,19 @@ def analyse(cfg: Config, df: pd.DataFrame, concentration: float = 10.0, n_draws:
                 "scores": {m: float(r[m]) for m in METRICS}}
 
     per_metric = {m: row_summary(front.loc[front[m].idxmin()]) for m in METRICS}
+    per_metric[metric] = row_summary(front.iloc[0])   # same score; keep the reported winner consistent
     # how much worse (in augCheb) is each metric's winner than the augCheb winner?
     gaps = {m: per_metric[m]["scores"]["augCheb"] - best_aug for m in METRICS}
+    # ... and in the selection metric, than the selected configuration
+    sel_gaps = {m: per_metric[m]["scores"][metric] - best_score for m in METRICS}
 
-    # near-optimal set: what you lose by picking any of these is <= tol of a trade-off range
-    near = front[front["augCheb"] <= best_aug + tol].reset_index(drop=True)
+    # near-optimal set: what you lose by picking any of these is <= tol (in the selection metric)
+    near = front[front[metric] <= best_score + tol].reset_index(drop=True)
 
     # robustness to the 'equal importance' assumption
     Nf = front[[f"n_{n}" for n in names]].to_numpy()
-    p = weight_stability(Nf, concentration=concentration, n_draws=n_draws, rho=rho, seed=seed, weights=w)
+    p = weight_stability(Nf, concentration=concentration, n_draws=n_draws, rho=rho, seed=seed, weights=w,
+                         metric=metric)
     stab = front[["uid"] + pnames + names].copy()
     stab["p_best"] = p
     stab = stab[stab["p_best"] > 0].sort_values("p_best", ascending=False).reset_index(drop=True)
@@ -210,11 +225,16 @@ def analyse(cfg: Config, df: pd.DataFrame, concentration: float = 10.0, n_draws:
                 out[c] = [_wquantile(x, w, 0.05), _wquantile(x, w, 0.95)]
         return out
 
+    # the selected point is a corner of the front: best on the front for some objective
+    corner = bool(len(front) > 2 and np.any(front.loc[0, [f"n_{n}" for n in names]].to_numpy(float) <= 1e-12))
     rec = {
+        "selection_metric": metric,
         "weights": dict(zip(names, map(float, w))),
-        "best": per_metric["augCheb"],
+        "best": per_metric[metric],
+        "best_is_front_corner": corner,
         "winner_by_metric": {m: per_metric[m]["uid"] for m in METRICS},
         "augCheb_gap_of_other_metric_winners": gaps,
+        "selection_metric_gap_of_other_metric_winners": sel_gaps,
         "near_optimal": {
             "tolerance": tol,
             "n": int(len(near)),
@@ -235,12 +255,13 @@ def analyse(cfg: Config, df: pd.DataFrame, concentration: float = 10.0, n_draws:
         "per_metric": per_metric,
     }
 
-    conv = convergence(N, S["augCheb"], df["seq"].to_numpy())
+    conv = convergence(N, S[metric], df["seq"].to_numpy(), name=metric)
     return Analysis(table=table, front=front, near_optimal=near, recommendation=rec,
                     stability=stab, convergence=conv, lo=lo, hi=hi)
 
 
-def convergence(N: np.ndarray, aug: np.ndarray, order_key: np.ndarray, n_points: int = 60) -> pd.DataFrame:
+def convergence(N: np.ndarray, aug: np.ndarray, order_key: np.ndarray, n_points: int = 60,
+                name: str = "augCheb") -> pd.DataFrame:
     """Best compromise score and hypervolume as trials accumulate (final normalisation).
 
     A plateau in both says more trials are unlikely to change the answer.
@@ -250,6 +271,6 @@ def convergence(N: np.ndarray, aug: np.ndarray, order_key: np.ndarray, n_points:
     n = len(a)
     ks = np.unique(np.linspace(1, n, min(n, n_points)).round().astype(int))
     best = np.minimum.accumulate(a)
-    rows = [{"n_trials": int(k), "best_augCheb": float(best[k - 1]), "hypervolume": hypervolume(Ns[:k])}
+    rows = [{"n_trials": int(k), f"best_{name}": float(best[k - 1]), "hypervolume": hypervolume(Ns[:k])}
             for k in ks]
     return pd.DataFrame(rows)
