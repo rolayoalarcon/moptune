@@ -42,13 +42,19 @@ def _has_discrete(cfg: Config) -> bool:
     return any(p.discrete for p in cfg.parameters)
 
 
-def compromise_score(cfg: Config, objectives: Dict[str, float]) -> float:
-    """Augmented Chebyshev distance to the ideal using fixed, user-given scales.
+def metric_score(cfg: Config, z) -> float:
+    """Selection-metric score (search.selection_metric, objective weights) of one vector of
+    scaled shortfalls z; the same formulas as analysis.scores()."""
+    from .analysis import scores   # local import: avoid cycle
+    s = scores(np.asarray(z, float)[None, :], weights=np.array(cfg.weights), rho=cfg.search.rho)
+    return float(s[cfg.search.selection_metric][0])
 
-    Used as the single search objective when strategy == 'compromise'.
+
+def compromise_score(cfg: Config, objectives: Dict[str, float]) -> float:
+    """Selection-metric distance to the ideal (default: augmented Chebyshev) using fixed,
+    user-given scales. Used as the single search objective when strategy == 'compromise'.
     """
-    z = [w * o.shortfall(objectives[o.name]) / o.scale for o, w in zip(cfg.objectives, cfg.weights)]
-    return max(z) + cfg.search.rho * sum(z)
+    return metric_score(cfg, [o.shortfall(objectives[o.name]) / o.scale for o in cfg.objectives])
 
 
 def make_sampler(cfg: Config) -> optuna.samplers.BaseSampler:
@@ -103,6 +109,8 @@ def load_study(cfg: Config, create: bool = True) -> optuna.Study:
     if cfg.search.strategy == "compromise" and not cfg.equal_weights:
         # the stored trial values depend on the weights; with strategy 'front' they don't
         spec["weights"] = dict(zip(cfg.objective_names, cfg.weights))
+    if cfg.search.strategy == "compromise" and cfg.search.selection_metric != "augCheb":
+        spec["selection_metric"] = cfg.search.selection_metric      # likewise
     if stored is None:
         study.set_user_attr("moptune", spec)
     elif stored != spec:
@@ -323,8 +331,9 @@ def import_results(cfg: Config, table: pd.DataFrame) -> int:
 # ------------------------------------------------------------------ refine stage
 
 def refine_study_name(cfg: Config) -> str:
-    """One refine study per weighting: '<study>__refine' (equal weights), '<study>__refine_w2-1', ..."""
-    return f"{cfg.study_name}__refine{cfg.weights_tag}"
+    """One refine study per weighting and selection metric: '<study>__refine' (equal weights,
+    augCheb), '<study>__refine_w2-1', '<study>__refine_L1', '<study>__refine_w2-1_L1', ..."""
+    return f"{cfg.study_name}__refine{cfg.selection_tag}"
 
 
 def _refine_prefix(cfg: Config, name: str) -> str:
@@ -332,14 +341,15 @@ def _refine_prefix(cfg: Config, name: str) -> str:
 
 
 def _refine_studies(cfg: Config):
-    """All refine studies of this study (any weighting), oldest first, as (study, 'refine', uid prefix).
+    """All refine studies of this study (any weighting / metric), oldest first, as
+    (study, 'refine', uid prefix).
 
-    Their evaluations are all valid data for the analysis, whatever weights steered them.
+    Their evaluations are all valid data for the analysis, whatever steered them.
     """
     storage = make_storage(cfg)
     base = f"{cfg.study_name}__refine"
     summaries = [s for s in optuna.get_all_study_summaries(storage=storage, include_best_trial=False)
-                 if s.study_name == base or s.study_name.startswith(base + "_w")]
+                 if s.study_name == base or s.study_name.startswith(base + "_")]
     far = datetime.max
     summaries.sort(key=lambda s: (s.datetime_start or far, s.study_name))
     return [(optuna.load_study(study_name=s.study_name, storage=storage), "refine",
@@ -356,9 +366,10 @@ def refine(cfg: Config, n_trials: int = 200, n_jobs: Optional[int] = None, sampl
 
     The normalisation (empirical ideal and nadir of the current Pareto front) is
     frozen from the stage-1 trials, and a single-objective sampler minimises the
-    weighted augmented Chebyshev distance, warm-started at the current best compromise.
-    Each weighting has its own refine study (see refine_study_name), because the
-    region worth refining depends on the weights.
+    selection metric (search.selection_metric, default augmented Chebyshev) with the
+    objective weights, warm-started at the current best compromise. Each weighting and
+    metric has its own refine study (see refine_study_name), because the region worth
+    refining depends on them.
     `n_trials` counts refine trials only; calling again resumes towards it.
     """
     from .analysis import normalise, pareto_mask, shortfalls   # local import: avoid cycle
@@ -379,11 +390,12 @@ def refine(cfg: Config, n_trials: int = 200, n_jobs: Optional[int] = None, sampl
         study = optuna.create_study(study_name=name, storage=storage, direction="minimize")
         study.set_user_attr("lo", lo); study.set_user_attr("rng", rng)
         study.set_user_attr("weights", dict(zip(cfg.objective_names, cfg.weights)))
+        study.set_user_attr("selection_metric", cfg.search.selection_metric)
 
-    # stage-1 trials scored with the frozen normalisation and the weights
-    w = np.array(cfg.weights)
-    Z = (D - np.array(lo)) / np.array(rng) * w
-    base_score = Z.max(axis=1) + cfg.search.rho * Z.sum(axis=1)
+    # stage-1 trials scored with the frozen normalisation, the weights and the selection metric
+    from .analysis import scores
+    Z = (D - np.array(lo)) / np.array(rng)
+    base_score = scores(Z, weights=np.array(cfg.weights), rho=cfg.search.rho)[cfg.search.selection_metric]
     dists = distributions(cfg)
     s = cfg.search
     if sampler == "cmaes":
@@ -414,8 +426,7 @@ def refine(cfg: Config, n_trials: int = 200, n_jobs: Optional[int] = None, sampl
         params = suggest_all(cfg, trial)
         obj = _evaluate_trial(cfg, trial, params, trials_root / f"{trial.number:06d}", prefix, cache)
         d = np.array([o.shortfall(obj[o.name]) for o in cfg.objectives])
-        z = (d - lo_v) / rng_v * w
-        return float(z.max() + s.rho * z.sum())
+        return metric_score(cfg, (d - lo_v) / rng_v)
 
     jobs = n_jobs or s.n_jobs
     optimize_until(study, objective, n_trials, jobs, show_progress_bar,

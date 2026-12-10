@@ -19,6 +19,7 @@ SAMPLERS = ("nsga2", "nsga3", "tpe", "random", "qmc", "gp", "cmaes")
 STRATEGIES = ("front", "compromise")
 PARSERS = ("json_stdout", "json_file")
 PARAM_TYPES = ("float", "int")
+SELECTION_METRICS = ("augCheb", "L1", "L2")
 
 
 class ConfigError(ValueError):
@@ -162,12 +163,15 @@ class Search:
     n_startup_trials: int = 20     # TPE / GP
     seed: Optional[int] = None
     rho: float = 1e-3              # augmentation weight in augmented Chebyshev
+    selection_metric: str = "augCheb"   # compromise score: augCheb | L1 | L2
 
     def validate(self) -> None:
         if self.strategy not in STRATEGIES:
             raise ConfigError(f"search.strategy must be one of {STRATEGIES}")
         if self.sampler not in SAMPLERS:
             raise ConfigError(f"search.sampler must be one of {SAMPLERS}")
+        if self.selection_metric not in SELECTION_METRICS:
+            raise ConfigError(f"search.selection_metric must be one of {SELECTION_METRICS}")
         if self.n_trials < 1 or self.n_jobs < 1 or self.population_size < 2:
             raise ConfigError("search: n_trials, n_jobs >= 1 and population_size >= 2 required")
         if self.strategy == "front" and self.sampler == "cmaes":
@@ -203,6 +207,13 @@ class Config:
     @property
     def equal_weights(self) -> bool:
         return len({o.weight for o in self.objectives}) == 1
+
+    @property
+    def selection_tag(self) -> str:
+        """Suffix identifying how a compromise is scored: weights and metric
+        ('' for equal weights and augCheb, else e.g. '_w2-1', '_L1' or '_w2-1_L1')."""
+        m = self.search.selection_metric
+        return self.weights_tag + ("" if m == "augCheb" else f"_{m}")
 
     @property
     def weights_tag(self) -> str:
@@ -319,4 +330,6 @@ search:
   n_jobs: 4                      # parallel evaluations
   population_size: 50
   seed: 1
+  # selection_metric: augCheb    # how the single recommended compromise is scored:
+                                 # augCheb (default) | L1 (weighted sum) | L2
 """
